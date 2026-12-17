@@ -1,0 +1,477 @@
+# TiDB + Redpanda CDC demo: data in and out of TiDB through Redpanda.
+# Service names, ports and topics are fixed in docs/DESIGN.md.
+# Start with `make up`, not `docker compose up`: the factory renders the CDC
+# pipeline from the Aurora catalog between infrastructure and pipelines.
+
+name: tidbcdc
+
+x-connect: &connect
+  image: redpandadata/connect:${CONNECT_VERSION:-4.123.0}
+  restart: unless-stopped
+  # Longer than Connect's 20s shutdown_timeout so in-flight batches finish
+  # and the consumer leaves its group cleanly.
+  stop_grace_period: 30s
+  environment: &connect-env
+    REDPANDA_BROKERS: redpanda-0:9092,redpanda-1:9092,redpanda-2:9092
+    AURORA_DSN: postgres://cdc_reader:${CDC_PASSWORD:-demo-only-cdc}@aurora:5432/ledger?sslmode=disable
+    TIDB_DSN: root@tcp(tidb:4000)/ledger?interpolateParams=true&multiStatements=true&time_zone=%27%2B00%3A00%27&maxAllowedPacket=67108864
+    REPORTING_DSN: postgres://reporting_writer:${REPORTING_WRITER_PASSWORD:-demo-only-writer}@reporting:5432/analytics?sslmode=disable
+    MSK_BROKERS: msk:9094
+    SEED_ACCOUNTS: ${SEED_ACCOUNTS:-50000}
+    LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    GOMEMLIMIT: 2400MiB
+    # Apply tuning (apply-tidb and fanout-reporting)
+    APPLY_THREADS: ${APPLY_THREADS:-4}
+    APPLY_MAX_IN_FLIGHT: ${APPLY_MAX_IN_FLIGHT:-8}
+    APPLY_BATCH_COUNT: ${APPLY_BATCH_COUNT:-2000}
+    FANOUT_BATCH_COUNT: ${FANOUT_BATCH_COUNT:-2000}
+  deploy:
+    resources:
+      limits: { cpus: "3", memory: 3g }
+
+# Connect containers that talk to MSK load the mTLS material from files into
+# environment variables, so the pipeline YAML references them the same way
+# Redpanda Cloud references secrets.
+x-msk-entrypoint: &msk-entrypoint
+  - /bin/sh
+  - -c
+  - >-
+    export MSK_CA_PEM="$$(cat /certs/ca.crt)"
+    MSK_CLIENT_CERT_PEM="$$(cat /certs/client.crt)"
+    MSK_CLIENT_KEY_PEM="$$(cat /certs/client.key)";
+    exec /redpanda-connect run /pipeline.yaml
+
+x-redpanda: &redpanda
+  image: redpandadata/redpanda:${REDPANDA_VERSION:-v26.3.2}
+  restart: unless-stopped
+  ulimits: { nofile: { soft: 65536, hard: 65536 } }
+  healthcheck:
+    test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
+    interval: 5s
+    timeout: 5s
+    retries: 30
+
+services:
+  # ---------------------------------------------------------------- sources
+  aurora:
+    image: postgres:17
+    restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=20
+      - -c
+      - max_wal_senders=20
+      - -c
+      - max_connections=200
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - synchronous_commit=on
+      - -c
+      - log_min_messages=warning
+    environment:
+      POSTGRES_DB: ledger
+      POSTGRES_USER: ledger_admin
+      POSTGRES_PASSWORD: ${AURORA_PASSWORD:-demo-only-aurora}
+      CDC_PASSWORD: ${CDC_PASSWORD:-demo-only-cdc}
+      SEED_CUSTOMERS: ${SEED_CUSTOMERS:-20000}
+      SEED_ACCOUNTS: ${SEED_ACCOUNTS:-50000}
+      SEED_TRANSACTIONS: ${SEED_TRANSACTIONS:-500000}
+    volumes:
+      - aurora-data:/var/lib/postgresql/data
+      - ./sql/aurora/00-init.sh:/docker-entrypoint-initdb.d/00-init.sh:ro
+      - ./sql/aurora:/sql:ro
+    ports: ["127.0.0.1:15432:5432"]
+    healthcheck:
+      # Healthy only after the seed finishes (init runs before the final start).
+      test: ["CMD-SHELL", "pg_isready -U ledger_admin -d ledger -h 127.0.0.1 && psql -U ledger_admin -d ledger -h 127.0.0.1 -tAc 'select count(*) from risk_scores' | grep -qv '^0$'"]
+      interval: 5s
+      timeout: 5s
+      retries: 120
+    deploy:
+      resources:
+        limits: { cpus: "4", memory: 3g }
+
+  msk:
+    image: apache/kafka:${KAFKA_VERSION:-4.1.1}
+    hostname: msk
+    restart: unless-stopped
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: CONTROLLER://:9093,CLIENT_TLS://:9094
+      KAFKA_ADVERTISED_LISTENERS: CLIENT_TLS://msk:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,CLIENT_TLS:SSL
+      KAFKA_INTER_BROKER_LISTENER_NAME: CLIENT_TLS
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@msk:9093
+      # Mutual TLS, as on Amazon MSK with TLS client authentication.
+      KAFKA_SSL_CLIENT_AUTH: required
+      KAFKA_SSL_KEYSTORE_TYPE: PEM
+      KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/certs/broker.pem
+      KAFKA_SSL_TRUSTSTORE_TYPE: PEM
+      KAFKA_SSL_TRUSTSTORE_LOCATION: /etc/kafka/certs/ca.crt
+      KAFKA_SSL_ENDPOINT_IDENTIFICATION_ALGORITHM: https
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG4J_ROOT_LOGLEVEL: WARN
+    volumes:
+      - ./certs/generated:/etc/kafka/certs:ro
+      - ./scripts/msk-client.properties:/etc/kafka/client.properties:ro
+      - msk-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server msk:9094 --command-config /etc/kafka/client.properties >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 20s
+      retries: 40
+    deploy:
+      resources:
+        limits: { cpus: "2", memory: 1500m }
+
+  # --------------------------------------------------------------- redpanda
+  redpanda-0:
+    <<: *redpanda
+    command:
+      - redpanda
+      - start
+      - --smp=1
+      - --memory=1500M
+      - --reserve-memory=0M
+      - --overprovisioned
+      - --default-log-level=warn
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda-0:9092,external://localhost:19092
+      - --rpc-addr=0.0.0.0:33145
+      - --advertise-rpc-addr=redpanda-0:33145
+      - --seeds=redpanda-0:33145,redpanda-1:33145,redpanda-2:33145
+    volumes: [redpanda-0:/var/lib/redpanda/data]
+    ports: ["127.0.0.1:19092:19092", "127.0.0.1:19644:9644"]
+
+  redpanda-1:
+    <<: *redpanda
+    command:
+      - redpanda
+      - start
+      - --smp=1
+      - --memory=1500M
+      - --reserve-memory=0M
+      - --overprovisioned
+      - --default-log-level=warn
+      - --kafka-addr=internal://0.0.0.0:9092
+      - --advertise-kafka-addr=internal://redpanda-1:9092
+      - --rpc-addr=0.0.0.0:33145
+      - --advertise-rpc-addr=redpanda-1:33145
+      - --seeds=redpanda-0:33145,redpanda-1:33145,redpanda-2:33145
+    volumes: [redpanda-1:/var/lib/redpanda/data]
+
+  redpanda-2:
+    <<: *redpanda
+    command:
+      - redpanda
+      - start
+      - --smp=1
+      - --memory=1500M
+      - --reserve-memory=0M
+      - --overprovisioned
+      - --default-log-level=warn
+      - --kafka-addr=internal://0.0.0.0:9092
+      - --advertise-kafka-addr=internal://redpanda-2:9092
+      - --rpc-addr=0.0.0.0:33145
+      - --advertise-rpc-addr=redpanda-2:33145
+      - --seeds=redpanda-0:33145,redpanda-1:33145,redpanda-2:33145
+    volumes: [redpanda-2:/var/lib/redpanda/data]
+
+  redpanda-init:
+    image: redpandadata/redpanda:${REDPANDA_VERSION:-v26.3.2}
+    profiles: ["init"]
+    entrypoint: ["/bin/bash", "/scripts/create-topics.sh"]
+    environment:
+      RPK_BROKERS: redpanda-0:9092,redpanda-1:9092,redpanda-2:9092
+      RPK_ADMIN_HOSTS: redpanda-0:9644
+    volumes:
+      - ./scripts/create-topics.sh:/scripts/create-topics.sh:ro
+      - ./config/generated:/generated:ro
+
+  console:
+    image: redpandadata/console:${CONSOLE_VERSION:-v3.15.0}
+    restart: unless-stopped
+    entrypoint: /bin/sh
+    command: -c 'echo "$$CONSOLE_CONFIG_FILE" > /tmp/config.yml; /app/console'
+    environment:
+      CONFIG_FILEPATH: /tmp/config.yml
+      CONSOLE_CONFIG_FILE: |
+        kafka:
+          brokers: ["redpanda-0:9092", "redpanda-1:9092", "redpanda-2:9092"]
+        redpanda:
+          adminApi:
+            enabled: true
+            urls: ["http://redpanda-0:9644"]
+    ports: ["127.0.0.1:8080:8080"]
+    depends_on:
+      redpanda-0: { condition: service_healthy }
+
+  # ------------------------------------------------------------------- tidb
+  pd:
+    image: pingcap/pd:${TIDB_VERSION:-v8.5.8}
+    restart: unless-stopped
+    command:
+      - --name=pd
+      - --client-urls=http://0.0.0.0:2379
+      - --peer-urls=http://0.0.0.0:2380
+      - --advertise-client-urls=http://pd:2379
+      - --advertise-peer-urls=http://pd:2380
+      - --initial-cluster=pd=http://pd:2380
+      - --data-dir=/data/pd
+      - --config=/etc/pd.toml
+      - --log-level=warn
+    volumes:
+      - ./config/tidb/pd.toml:/etc/pd.toml:ro
+      - pd-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:2379/pd/api/v1/health | grep -q '\"health\": true'"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+
+  tikv:
+    image: pingcap/tikv:${TIDB_VERSION:-v8.5.8}
+    restart: unless-stopped
+    ulimits: { nofile: { soft: 1000000, hard: 1000000 } }
+    command:
+      - --addr=0.0.0.0:20160
+      - --advertise-addr=tikv:20160
+      - --status-addr=0.0.0.0:20180
+      - --advertise-status-addr=tikv:20180
+      - --data-dir=/data/tikv
+      - --pd=pd:2379
+      - --config=/etc/tikv.toml
+      - --log-level=warn
+    volumes:
+      - ./config/tidb/tikv.toml:/etc/tikv.toml:ro
+      - tikv-data:/data
+    depends_on:
+      pd: { condition: service_healthy }
+    deploy:
+      resources:
+        limits: { cpus: "4", memory: 4g }
+
+  tidb:
+    image: pingcap/tidb:${TIDB_VERSION:-v8.5.8}
+    restart: unless-stopped
+    command:
+      - --store=tikv
+      - --path=pd:2379
+      - --advertise-address=tidb
+      - --config=/etc/tidb.toml
+      - -L=warn
+    volumes:
+      - ./config/tidb/tidb.toml:/etc/tidb.toml:ro
+    ports: ["127.0.0.1:4000:4000", "127.0.0.1:10080:10080"]
+    depends_on:
+      tikv: { condition: service_started }
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:10080/status >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+    deploy:
+      resources:
+        limits: { cpus: "4", memory: 3g }
+
+  ticdc:
+    image: pingcap/ticdc:${TIDB_VERSION:-v8.5.8}
+    restart: unless-stopped
+    entrypoint: ["/cdc"]
+    command:
+      - server
+      - --pd=http://pd:2379
+      - --addr=0.0.0.0:8300
+      - --advertise-addr=ticdc:8300
+      - --data-dir=/data/ticdc
+      - --log-level=warn
+      - --tz=UTC
+    volumes: [ticdc-data:/data]
+    ports: ["127.0.0.1:8300:8300"]
+    depends_on:
+      tidb: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8300/api/v2/health >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+
+  tidb-schema:
+    image: mysql:8.4
+    profiles: ["init"]
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - >-
+        set -e;
+        mysql -h tidb -P 4000 -u root < /sql/01-schema.sql;
+        if [ -s /generated/tidb-scale.sql ]; then mysql -h tidb -P 4000 -u root ledger < /generated/tidb-scale.sql; fi;
+        echo "tidb schema applied"
+    volumes:
+      - ./sql/tidb:/sql:ro
+      - ./config/generated:/generated:ro
+
+  ticdc-changefeed:
+    image: pingcap/ticdc:${TIDB_VERSION:-v8.5.8}
+    profiles: ["init"]
+    entrypoint: ["/bin/sh", "/scripts/create-changefeed.sh"]
+    volumes:
+      - ./scripts/create-changefeed.sh:/scripts/create-changefeed.sh:ro
+      - ./config/ticdc/changefeed.toml:/config/changefeed.toml:ro
+
+  # ------------------------------------------------------------- downstream
+  reporting:
+    image: postgres:17
+    restart: unless-stopped
+    command: ["postgres", "-c", "max_connections=100", "-c", "log_min_messages=warning"]
+    environment:
+      POSTGRES_DB: analytics
+      POSTGRES_USER: analytics_admin
+      POSTGRES_PASSWORD: ${REPORTING_PASSWORD:-demo-only-reporting}
+      WRITER_PASSWORD: ${REPORTING_WRITER_PASSWORD:-demo-only-writer}
+    volumes:
+      - reporting-data:/var/lib/postgresql/data
+      - ./sql/reporting/00-init.sh:/docker-entrypoint-initdb.d/00-init.sh:ro
+      - ./sql/reporting:/sql:ro
+      - ./config/generated:/generated:ro
+    ports: ["127.0.0.1:15433:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U analytics_admin -d analytics -h 127.0.0.1 && psql -U analytics_admin -d analytics -h 127.0.0.1 -tAc \"select 1 from pg_roles where rolname = 'reporting_writer'\" | grep -q 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+
+  # -------------------------------------------------------------- pipelines
+  cdc-aurora:
+    <<: *connect
+    profiles: ["pipelines"]
+    environment:
+      <<: *connect-env
+      REDPANDA_LICENSE_FILEPATH: /etc/redpanda/redpanda.license
+      CDC_SLOT: ${CDC_SLOT:-tidbcdc_ingest}
+    volumes:
+      - ./connect/generated/cdc-aurora.yaml:/pipeline.yaml:ro
+      - ${REDPANDA_LICENSE_FILE:-./license/redpanda.license}:/etc/redpanda/redpanda.license:ro
+    command: ["run", "/pipeline.yaml"]
+    ports: ["127.0.0.1:4195:4195"]
+
+  apply-tidb:
+    <<: *connect
+    profiles: ["pipelines"]
+    volumes: ["./connect/apply-tidb.yaml:/pipeline.yaml:ro"]
+    command: ["run", "/pipeline.yaml"]
+    ports: ["127.0.0.1:4196:4195"]
+
+  msk-ingest:
+    <<: *connect
+    profiles: ["pipelines"]
+    entrypoint: *msk-entrypoint
+    command: []
+    volumes:
+      - ./connect/msk-ingest.yaml:/pipeline.yaml:ro
+      - ./certs/generated:/certs:ro
+    ports: ["127.0.0.1:4197:4195"]
+
+  fanout-reporting:
+    <<: *connect
+    profiles: ["pipelines"]
+    volumes: ["./connect/fanout-reporting.yaml:/pipeline.yaml:ro"]
+    command: ["run", "/pipeline.yaml"]
+    ports: ["127.0.0.1:4198:4195"]
+
+  # ------------------------------------------------------------------- load
+  legacy-producer:
+    <<: *connect
+    profiles: ["load"]
+    entrypoint: *msk-entrypoint
+    command: []
+    environment:
+      <<: *connect-env
+      MSK_PRODUCE_INTERVAL: ${MSK_PRODUCE_INTERVAL:-2ms}
+    volumes:
+      - ./connect/legacy-producer.yaml:/pipeline.yaml:ro
+      - ./certs/generated:/certs:ro
+    ports: ["127.0.0.1:4199:4195"]
+
+  loadgen:
+    image: postgres:17
+    profiles: ["load"]
+    restart: "no"
+    entrypoint: ["/bin/bash", "/load/run.sh"]
+    volumes: ["./load:/load:ro"]
+    environment:
+      PGPASSWORD: ${AURORA_PASSWORD:-demo-only-aurora}
+      LOAD_TPS: ${LOAD_TPS:-1000}
+      LOAD_CLIENTS: ${LOAD_CLIENTS:-16}
+      LOAD_SECONDS: ${LOAD_SECONDS:-600}
+      SEED_ACCOUNTS: ${SEED_ACCOUNTS:-50000}
+      SEED_TRANSACTIONS: ${SEED_TRANSACTIONS:-500000}
+      SCALE_TABLES: ${SCALE_TABLES:-0}
+
+  # ------------------------------------------------------------------ tools
+  tools:
+    build: ./tools
+    image: tidbcdc-tools:latest
+    profiles: ["tools"]
+    working_dir: /demo
+    environment:
+      DEMO_ROOT: /demo
+      AURORA_ADMIN_DSN: postgresql://ledger_admin:${AURORA_PASSWORD:-demo-only-aurora}@aurora:5432/ledger
+      TIDB_HOST: tidb
+      REPORTING_ADMIN_DSN: postgresql://analytics_admin:${REPORTING_PASSWORD:-demo-only-reporting}@reporting:5432/analytics
+      REDPANDA_BROKERS: redpanda-0:9092,redpanda-1:9092,redpanda-2:9092
+      MSK_BROKERS: msk:9094
+      PROMETHEUS_URL: http://prometheus:9090
+      SCALE_TABLES: ${SCALE_TABLES:-0}
+      SCOREBOARD_WINDOW: ${SCOREBOARD_WINDOW:-15}
+      VERIFY_WATERMARK_SLACK: ${VERIFY_WATERMARK_SLACK:-0}
+      CDC_SLOT: ${CDC_SLOT:-tidbcdc_ingest}
+      CORE_PARTITIONS: ${CORE_PARTITIONS:-12}
+      SCALE_PARTITIONS: ${SCALE_PARTITIONS:-1}
+    volumes: [".:/demo"]
+
+  # ---------------------------------------------------------- observability
+  prometheus:
+    image: prom/prometheus:${PROMETHEUS_VERSION:-v3.8.0}
+    restart: unless-stopped
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=2d", "--web.enable-lifecycle"]
+    volumes:
+      - ./config/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports: ["127.0.0.1:9090:9090"]
+
+  grafana:
+    image: grafana/grafana:${GRAFANA_VERSION:-12.3.0}
+    restart: unless-stopped
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-demo-only-grafana}
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/tidb-cdc-overview.json
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - ./config/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./config/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on: [prometheus]
+
+volumes:
+  aurora-data:
+  reporting-data:
+  msk-data:
+  redpanda-0:
+  redpanda-1:
+  redpanda-2:
+  pd-data:
+  tikv-data:
+  ticdc-data:
+  prometheus-data:

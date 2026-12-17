@@ -1,0 +1,12 @@
+# TiCDC changefeed: every table in database `ledger` -> Redpanda.
+# One topic per table, partitioned by primary key so each row's changes
+# stay in order on one partition.
+case-sensitive = false
+
+[filter]
+rules = ['ledger.*']
+
+[sink]
+dispatchers = [
+  { matcher = ['ledger.*'], topic = "tidb.{schema}.{table}", partition = "index-value" },
+]

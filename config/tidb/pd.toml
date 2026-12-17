@@ -1,0 +1,3 @@
+# Single-replica placement for a laptop or single-host demo.
+[replication]
+max-replicas = 1

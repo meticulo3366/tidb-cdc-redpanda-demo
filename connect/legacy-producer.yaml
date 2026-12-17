@@ -1,0 +1,38 @@
+# legacy-producer: simulates the existing applications that publish card
+# authorization events to MSK over mutual TLS. Load generator only.
+
+http:
+  address: 0.0.0.0:4195
+
+input:
+  generate:
+    interval: ${MSK_PRODUCE_INTERVAL:2ms}
+    batch_size: ${MSK_PRODUCE_BATCH:1}
+    mapping: |
+      let acct = random_int(min: 1, max: ${SEED_ACCOUNTS:50000})
+      root.auth_id = uuid_v4()
+      root.account_id = $acct
+      let cents = random_int(min: 100, max: 250000)
+      root.amount = "%d.%02d".format((($cents - $cents % 100) / 100).int64(), ($cents % 100).int64())
+      root.merchant = "merchant-" + ($acct % 977).string()
+      root.mcc = (5000 + $acct % 4000).string()
+      root.decision = if random_int(max: 100) < 3 { "declined" } else { "approved" }
+      root.event_ms = timestamp_unix_milli()
+
+output:
+  redpanda:
+    seed_brokers: [ "${MSK_BROKERS}" ]
+    topic: ${MSK_TOPIC:payments.card-authorizations}
+    key: ${! json("auth_id") }
+    compression: lz4
+    max_in_flight: 4
+    tls:
+      enabled: true
+      root_cas: "${MSK_CA_PEM}"
+      client_certs:
+        - cert: "${MSK_CLIENT_CERT_PEM}"
+          key: "${MSK_CLIENT_KEY_PEM}"
+
+logger:
+  level: ${LOG_LEVEL:INFO}
+  format: logfmt

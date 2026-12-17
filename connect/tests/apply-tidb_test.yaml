@@ -1,0 +1,71 @@
+tests:
+  - name: a mixed batch becomes one message, last change per key wins
+    target_processors: '../apply-tidb.yaml#/pipeline/processors'
+    input_batch:
+      - content: '{"account_id": 1, "balance": "10.00", "status": "open"}'
+        metadata: { table: accounts, op: insert, pk_cols: account_id, src_lsn: "0/10", src_commit_ms: "1000" }
+      - content: '{"txn_id": 9, "entry_no": 2, "amount": "5.00"}'
+        metadata: { table: ledger_entries, op: read, pk_cols: "txn_id,entry_no" }
+      - content: '{"account_id": 1, "balance": "12.50", "status": "open"}'
+        metadata: { table: accounts, op: update, pk_cols: account_id, src_lsn: "0/11", src_commit_ms: "1001" }
+      - content: '{"account_id": 2, "balance": null, "status": null}'
+        metadata: { table: accounts, op: delete, pk_cols: account_id, src_lsn: "0/12", src_commit_ms: "1002" }
+    output_batches:
+      - - json_equals:
+            sql: "INSERT INTO `accounts` (`_src_commit_ms`,`_src_lsn`,`account_id`,`balance`,`status`) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE `_src_commit_ms`=VALUES(`_src_commit_ms`),`_src_lsn`=VALUES(`_src_lsn`),`balance`=VALUES(`balance`),`status`=VALUES(`status`);\nDELETE FROM `accounts` WHERE (`account_id`) IN ((?));\nINSERT INTO `ledger_entries` (`_src_commit_ms`,`_src_lsn`,`amount`,`entry_no`,`txn_id`) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE `_src_commit_ms`=VALUES(`_src_commit_ms`),`_src_lsn`=VALUES(`_src_lsn`),`amount`=VALUES(`amount`)"
+            args: [1001, "0/11", 1, "12.50", "open", 2, null, null, "5.00", 2, 9]
+            rows: 3
+            statements:
+              - { table: accounts, kind: upsert, rows: 1 }
+              - { table: accounts, kind: delete, rows: 1 }
+              - { table: ledger_entries, kind: upsert, rows: 1 }
+
+  - name: delete then re-insert of the same key keeps the insert
+    target_processors: '../apply-tidb.yaml#/pipeline/processors'
+    input_batch:
+      - content: '{"customer_id": 5, "full_name": null}'
+        metadata: { table: customers, op: delete, pk_cols: customer_id, src_lsn: "0/20", src_commit_ms: "2000" }
+      - content: '{"customer_id": 5, "full_name": "Customer 5"}'
+        metadata: { table: customers, op: insert, pk_cols: customer_id, src_lsn: "0/21", src_commit_ms: "2001" }
+    output_batches:
+      - - json_contains:
+            args: [2001, "0/21", 5, "Customer 5"]
+            rows: 1
+            statements: [ { table: customers, kind: upsert, rows: 1 } ]
+
+  - name: unchanged TOAST columns are left out, so rows split by column set
+    target_processors: '../apply-tidb.yaml#/pipeline/processors'
+    input_batch:
+      - content: '{"customer_id": 1, "full_name": "A", "email": "__unchanged_toast__"}'
+        metadata: { table: customers, op: update, pk_cols: customer_id, src_lsn: "0/30", src_commit_ms: "3000" }
+      - content: '{"customer_id": 2, "full_name": "B", "email": "b@example.com"}'
+        metadata: { table: customers, op: update, pk_cols: customer_id, src_lsn: "0/31", src_commit_ms: "3001" }
+    output_batches:
+      - - json_equals:
+            sql: "INSERT INTO `customers` (`_src_commit_ms`,`_src_lsn`,`customer_id`,`full_name`) VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE `_src_commit_ms`=VALUES(`_src_commit_ms`),`_src_lsn`=VALUES(`_src_lsn`),`full_name`=VALUES(`full_name`);\nINSERT INTO `customers` (`_src_commit_ms`,`_src_lsn`,`customer_id`,`email`,`full_name`) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE `_src_commit_ms`=VALUES(`_src_commit_ms`),`_src_lsn`=VALUES(`_src_lsn`),`email`=VALUES(`email`),`full_name`=VALUES(`full_name`)"
+            args: [3000, "0/30", 1, "A", 3001, "0/31", 2, "b@example.com", "B"]
+            rows: 2
+            statements:
+              - { table: customers, kind: upsert, rows: 1 }
+              - { table: customers, kind: upsert, rows: 1 }
+
+  - name: a failure on any message fails the whole batch (it is rejected, never written)
+    target_processors: '../apply-tidb.yaml#/pipeline/processors'
+    input_batch:
+      - content: '{"account_id": 1, "balance": "10.00"}'
+        metadata: { table: accounts, op: insert, pk_cols: account_id, src_lsn: "0/40", src_commit_ms: "4000" }
+      - content: '{"account_id": 2, "balance": "11.00"}'
+        metadata: { table: accounts, op: insert, src_lsn: "0/41", src_commit_ms: "4001" }
+    output_batches:
+      - - bloblang: 'errored() && error().contains("a change in this batch failed")'
+
+  - name: composite keys containing the separator do not collide
+    target_processors: '../apply-tidb.yaml#/pipeline/processors'
+    input_batch:
+      - content: '{"a": "x|y", "b": "z", "v": 1}'
+        metadata: { table: pairs, op: insert, pk_cols: "a,b", src_lsn: "0/50", src_commit_ms: "5000" }
+      - content: '{"a": "x", "b": "y|z", "v": 2}'
+        metadata: { table: pairs, op: insert, pk_cols: "a,b", src_lsn: "0/51", src_commit_ms: "5001" }
+    output_batches:
+      - - json_contains:
+            rows: 2

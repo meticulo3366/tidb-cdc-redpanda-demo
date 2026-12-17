@@ -1,0 +1,229 @@
+# fanout-reporting: TiDB (via TiCDC) -> Redpanda (tidb.ledger.*) -> reporting PostgreSQL
+#
+#   TiCDC canal-json --redpanda input, ordered per partition-->
+#   drop watermarks and DDL --> mask PII, derive columns -->
+#   last change per key wins inside the batch -->
+#   one SQL statement per batch: data-modifying CTEs with a multi-row
+#   INSERT ... ON CONFLICT DO UPDATE and a DELETE per table
+#
+# TiCDC partitions every topic by primary key (index-value dispatcher), so
+# each row's changes arrive in commit order on one partition. canal-json
+# carries the table, primary key names (pkNames), column types (mysqlType)
+# and the TiDB commit time (es), so this pipeline needs no table catalog.
+#
+# Delivery: at-least-once into idempotent upserts and deletes by primary key.
+
+http:
+  address: 0.0.0.0:4195
+
+input:
+  label: tidb_changefeed_topics
+  broker:
+    inputs:
+      - redpanda:
+          seed_brokers: [ "${REDPANDA_BROKERS}" ]
+          regexp_topics_include: [ '^tidb\.ledger\..*' ]
+          consumer_group: ${FANOUT_GROUP:fanout-reporting}
+          start_offset: earliest
+          # Fail over fast: a crashed consumer's partitions move after 10s.
+          session_timeout: 10s
+          rebalance_timeout: 15s
+          heartbeat_interval: 1s
+          commit_period: 1s
+          # Small per-partition yields; the broker below assembles them
+          # into batches of up to 2000 rows.
+          max_yield_batch_bytes: 256KiB
+    batching:
+      count: ${FANOUT_BATCH_COUNT:2000}
+      byte_size: 8388608
+      period: ${FANOUT_BATCH_PERIOD:50ms}
+
+pipeline:
+  # Safe to parallelise: the ordered redpanda input never has two batches
+  # from the same partition in flight, and TiCDC's index-value dispatcher
+  # keeps every key on one partition.
+  threads: ${APPLY_THREADS:4}
+  processors:
+    - label: parse_canal_json
+      mapping: |
+        # TiCDC canal-json: keep row changes, drop watermarks and DDL events.
+        # Rows stay inside the message (no split), so every message maps to
+        # exactly one Kafka offset.
+        let doc = content().parse_json()
+        root = if ["INSERT", "UPDATE", "DELETE"].contains($doc.type) && !$doc.isDdl.or(false) {
+          {"changes": $doc.data.map_each(r -> {
+            "op": $doc.type.lowercase(),
+            "table": $doc.table,
+            "pk": $doc.pkNames,
+            "types": $doc.mysqlType,
+            "tidb_commit_ms": $doc.es,
+            "row": r
+          })}
+        } else {
+          deleted()
+        }
+
+    - label: hop_latency
+      metric:
+        type: timing
+        name: cdc_hop_latency
+        labels:
+          hop: tidb_to_reporting
+        # Observability must never fail a change: errors fall back to 0.
+        value: '${! ((timestamp_unix_milli() - json("changes").index(0).tidb_commit_ms.number()) * 1000000).int64().catch(0) }'
+
+    - label: transform
+      mapping: |
+        map transform_change {
+          # Inside `match`, `this` is the matched value, so source fields are
+          # read through $src.
+          let src = this.row
+          # Bookkeeping: TiDB's apply time and commit time travel downstream.
+          let row = $src.without("_applied_at").merge({
+            "_tidb_applied_at": $src._applied_at,
+            "_tidb_commit_ms": this.tidb_commit_ms.int64()
+          })
+          let types = this.types.without("_applied_at", "email", "tax_id").merge({
+            "_tidb_applied_at": "timestamp",
+            "_tidb_commit_ms": "bigint"
+          })
+          # Business rules per table. PII never reaches the reporting database.
+          let row = match this.table {
+            "customers" => $row.without("email", "tax_id").merge({
+              "email_sha256": $src.email.or("").hash("sha256").encode("hex"),
+              "tax_id_last4": $src.tax_id.or("0000").slice(-4)
+            }),
+            "transactions" => $row.merge({
+              "amount_band": if $src.amount == null { "unknown" }
+                else if $src.amount.number() >= 1000 { "large" }
+                else if $src.amount.number() >= 100 { "medium" }
+                else { "small" }
+            }),
+            _ => $row
+          }
+          root.op = this.op
+          root.table = this.table
+          root.pk = this.pk
+          root.types = $types
+          root.row = $row
+        }
+        root.changes = this.changes.map_each(c -> c.apply("transform_change"))
+
+    # archive keeps only the first message's error flag, so carry every
+    # message's error inside its content; build_sql fails the batch on any.
+    - label: carry_errors
+      mapping: 'root = if errored() { {"__failed": error()} } else { this }'
+
+    # The whole input batch becomes ONE message and ONE SQL statement, so it
+    # is applied, and acknowledged, as a unit.
+    - archive:
+        format: json_array
+
+    - label: build_sql
+      mapping: |
+        map table_plans {
+          # this: {"table": name, "changes": [...]} in arrival order.
+          # Returns statement plans; placeholders are numbered later.
+          let pk = this.changes.index(0).pk
+          let types = this.changes.index(0).types
+          let pgcast = {
+            "bigint": "::bigint", "int": "::integer", "mediumint": "::integer",
+            "smallint": "::smallint", "tinyint": "::smallint", "decimal": "::numeric",
+            "double": "::double precision", "float": "::real",
+            "timestamp": "::timestamptz", "datetime": "::timestamp", "date": "::date",
+            "json": "::jsonb"
+          }
+          let cast = $types.map_each(kv -> $pgcast.get(kv.value.re_replace_all("[ (].*$", "")).or(""))
+          # Compact: last change per primary key wins.
+          let sorted = this.changes.enumerated().map_each(e -> {
+            "k": $pk.map_each(c -> e.value.row.get(c)).format_json(no_indent: true),
+            "o": "%010d".format(e.index),
+            "c": e.value
+          }).sort_by(x -> x.k + "\u0000" + x.o)
+          let n = $sorted.length()
+          let last = $sorted.enumerated().filter(e -> e.index == $n - 1 || $sorted.index(e.index + 1).k != e.value.k).map_each(e -> e.value.c)
+          let ups = $last.filter(c -> c.op != "delete").map_each(c -> c.row)
+          let dels = $last.filter(c -> c.op == "delete").map_each(c -> c.row)
+          let sigs = $ups.map_each(r -> r.keys().sort().join(",")).unique()
+          let upserts = $sigs.map_each(sig -> $ups.filter(r -> r.keys().sort().join(",") == sig)).map_each(rows -> {
+            "kind": "upsert", "table": this.table, "pk": $pk, "cast": $cast,
+            "cols": rows.index(0).keys().sort(), "rows": rows,
+            "params": rows.length() * rows.index(0).keys().length()
+          })
+          let deletes = if $dels.length() == 0 { [] } else { [ {
+            "kind": "delete", "table": this.table, "pk": $pk, "cast": $cast,
+            "cols": $pk, "rows": $dels, "params": $dels.length() * $pk.length()
+          } ] }
+          root = $upserts.concat($deletes)
+        }
+        map render {
+          # this: {"p": plan, "offset": first placeholder number - 1}
+          let qi = "\""
+          let p = this.p
+          let off = this.offset
+          let w = $p.cols.length()
+          let tbl = "ledger." + $qi + $p.table + $qi
+          let values = $p.rows.enumerated().map_each(r -> "(" + $p.cols.enumerated().map_each(c -> "$" + ($off + r.index * $w + c.index + 1).string() + $p.cast.get(c.value).or("")).join(",") + ")").join(",")
+          root.sql = if $p.kind == "upsert" {
+            "INSERT INTO " + $tbl + " (" + $p.cols.map_each(c -> $qi + c + $qi).join(",") + ") VALUES " + $values +
+            " ON CONFLICT (" + $p.pk.map_each(c -> $qi + c + $qi).join(",") + ") DO UPDATE SET " +
+            $p.cols.filter(c -> !$p.pk.contains(c)).map_each(c -> $qi + c + $qi + "=EXCLUDED." + $qi + c + $qi).join(",")
+          } else {
+            "DELETE FROM " + $tbl + " WHERE (" + $p.pk.map_each(c -> $qi + c + $qi).join(",") + ") IN (" + $values + ")"
+          }
+          root.args = $p.rows.map_each(r -> $p.cols.map_each(c -> r.get(c))).flatten()
+        }
+        let failed = this.filter(m -> m.__failed != null)
+        let changes = if $failed.length() > 0 { throw("a change in this batch failed: " + $failed.index(0).__failed) } else { this }.map_each(m -> m.changes).flatten()
+        let plans = $changes.map_each(c -> c.table).unique().map_each(t -> {"table": t, "changes": $changes.filter(c -> c.table == t)}.apply("table_plans")).flatten()
+        let counts = $plans.map_each(p -> p.params)
+        let total = $counts.sum()
+        let rendered = $plans.enumerated().map_each(e -> {"p": e.value, "offset": if e.index == 0 { 0 } else { $counts.slice(0, e.index).sum() }}.apply("render"))
+        root = if $plans.length() == 0 { throw("batch produced no statements") }
+          else if $total > 65535 { throw("batch needs " + $total.string() + " parameters; lower FANOUT_BATCH_COUNT") }
+          else { {
+            # Data-modifying CTEs run exactly once each, in one statement and
+            # one transaction: all of the batch lands, or none of it.
+            "sql": if $rendered.length() == 1 { $rendered.index(0).sql } else {
+              "WITH " + $rendered.enumerated().map_each(e -> "s" + e.index.string() + " AS (" + e.value.sql + ")").join(", ") + " SELECT 1"
+            },
+            "args": $rendered.map_each(r -> r.args).flatten(),
+            "rows": $plans.map_each(p -> p.rows.length()).sum(),
+            "statements": $plans.map_each(p -> {"table": p.table, "kind": p.kind, "rows": p.rows.length()})
+          } }
+
+    - label: rows_submitted
+      metric:
+        type: counter_by
+        name: cdc_rows_submitted
+        labels:
+          target: reporting
+        value: '${! json("rows") }'
+
+output:
+  label: reporting
+  switch:
+    cases:
+      # Never skip a change: reject anything a step above failed on, so the
+      # partitions stop and alert instead of silently moving past it.
+      - check: errored()
+        output:
+          reject: 'fanout-reporting could not translate a batch: ${! error() }'
+      - output:
+          sql_raw:
+            driver: postgres
+            dsn: "${REPORTING_DSN}"
+            unsafe_dynamic_query: true
+            query: '${! json("sql").not_empty() }'
+            args_mapping: root = this.args
+            conn_max_open: 8
+            max_in_flight: ${APPLY_MAX_IN_FLIGHT:8}
+
+metrics:
+  prometheus:
+    use_histogram_timing: true
+    histogram_buckets: [0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60]
+
+logger:
+  level: ${LOG_LEVEL:INFO}
+  format: logfmt

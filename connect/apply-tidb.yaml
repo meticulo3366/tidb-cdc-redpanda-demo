@@ -1,0 +1,179 @@
+# apply-tidb: Redpanda (aurora.ledger.*) -> TiDB
+#
+#   aurora.ledger.<table>  --redpanda input, ordered per partition-->
+#   last change per key wins inside the batch -->
+#   multi-row INSERT ... ON DUPLICATE KEY UPDATE and DELETE per table, sent
+#   as one multi-statement round trip per batch
+#
+# One pipeline serves every table: the table name, operation and primary key
+# columns travel as message headers set by cdc-aurora, so adding a table adds
+# no code here.
+#
+# Delivery: at-least-once. Offsets commit only after TiDB acknowledges the
+# write. Messages for one key share a partition, each partition is applied in
+# order, and every write is an idempotent upsert or delete by primary key, so
+# a replay after a crash converges to the same state.
+#
+# Lint:  docker run --rm -v $PWD/connect:/c redpandadata/connect:4.123.0 lint /c/apply-tidb.yaml
+# Test:  make test-pipelines
+
+http:
+  address: 0.0.0.0:4195
+
+input:
+  label: aurora_topics
+  broker:
+    inputs:
+      - redpanda:
+          seed_brokers: [ "${REDPANDA_BROKERS}" ]
+          regexp_topics_include: [ '^aurora\.ledger\..*' ]
+          consumer_group: ${APPLY_TIDB_GROUP:apply-tidb}
+          start_offset: earliest
+          # Fail over fast: a crashed consumer's partitions move after 10s.
+          session_timeout: 10s
+          rebalance_timeout: 15s
+          heartbeat_interval: 1s
+          commit_period: 1s
+          # Small per-partition yields; the broker below assembles them
+          # into batches of up to 2000 rows.
+          max_yield_batch_bytes: 256KiB
+    batching:
+      count: ${APPLY_BATCH_COUNT:2000}
+      byte_size: 8388608
+      period: ${APPLY_BATCH_PERIOD:50ms}
+
+pipeline:
+  # Safe to parallelise: the ordered redpanda input never has two batches
+  # from the same partition in flight, and a key always maps to one
+  # partition, so concurrent batches never touch the same row.
+  threads: ${APPLY_THREADS:4}
+  processors:
+    - label: hop_latency
+      switch:
+        - check: '@src_commit_ms != null'
+          processors:
+            - metric:
+                type: timing
+                name: cdc_hop_latency
+                labels:
+                  hop: aurora_to_tidb
+                # Observability must never fail a change: errors fall back to 0.
+                value: '${! ((timestamp_unix_milli() - @src_commit_ms.number()) * 1000000).int64().catch(0) }'
+
+    - label: to_change
+      mapping: |
+        root.op = @op
+        root.table = @table
+        root.pk = @pk_cols.split(",")
+        # JSON documents (jsonb) are written as JSON text. Unchanged TOAST
+        # columns arrive as a marker: leave them out so the stored value is kept.
+        root.row = this.filter(kv -> kv.value != "__unchanged_toast__").map_each(kv -> if ["object", "array"].contains(kv.value.type()) {
+          kv.value.format_json(no_indent: true)
+        } else {
+          kv.value
+        })
+        root.row._src_lsn = @src_lsn
+        root.row._src_commit_ms = @src_commit_ms.number().catch(null)
+
+    # archive keeps only the first message's error flag, so carry every
+    # message's error inside its content; build_sql fails the batch on any.
+    - label: carry_errors
+      mapping: 'root = if errored() { {"__failed": error()} } else { this }'
+
+    # The whole input batch becomes ONE message, so it is applied, and
+    # acknowledged, as a unit: either every change in it reaches TiDB or
+    # none of its offsets are committed. (Splitting a batch into several
+    # output messages would make acknowledgement depend on mapping each
+    # result back to its source offsets.)
+    - archive:
+        format: json_array
+
+    - label: build_sql
+      mapping: |
+        map table_statements {
+          # this: {"table": name, "changes": [change, ...]} in arrival order
+          let q = "`"
+          let t = this.table
+          let pk = this.changes.index(0).pk
+          # Compact: sort by (primary key, arrival order), keep the last change
+          # per key. O(n log n), no per-row object copies.
+          let sorted = this.changes.enumerated().map_each(e -> {
+            "k": $pk.map_each(c -> e.value.row.get(c)).format_json(no_indent: true),
+            "o": "%010d".format(e.index),
+            "c": e.value
+          }).sort_by(x -> x.k + "\u0000" + x.o)
+          let n = $sorted.length()
+          let last = $sorted.enumerated().filter(e -> e.index == $n - 1 || $sorted.index(e.index + 1).k != e.value.k).map_each(e -> e.value.c)
+          let ups = $last.filter(c -> c.op != "delete").map_each(c -> c.row)
+          let dels = $last.filter(c -> c.op == "delete").map_each(c -> c.row)
+          # Rows with the same column set share one multi-row upsert of at
+          # most 1000 rows.
+          let sigs = $ups.map_each(r -> r.keys().sort().join(",")).unique()
+          let chunks = $sigs.map_each(sig -> $ups.filter(r -> r.keys().sort().join(",") == sig)).map_each(rows -> range(0, ((rows.length() + 999) / 1000).floor().int64()).map_each(k -> rows.slice(k * 1000, [(k + 1) * 1000, rows.length()].min()))).flatten()
+          let pkph = "(" + $pk.map_each(c -> "?").join(",") + ")"
+          let upserts = $chunks.map_each(rows -> {"cols": rows.index(0).keys().sort(), "rows": rows}).map_each(g -> {
+            "kind": "upsert", "table": $t, "rows": g.rows.length(),
+            "sql": "INSERT INTO " + $q + $t + $q + " (" + g.cols.map_each(c -> $q + c + $q).join(",") + ") VALUES " +
+                   g.rows.map_each(r -> "(" + g.cols.map_each(c -> "?").join(",") + ")").join(",") +
+                   " ON DUPLICATE KEY UPDATE " +
+                   g.cols.filter(c -> !$pk.contains(c)).map_each(c -> $q + c + $q + "=VALUES(" + $q + c + $q + ")").join(","),
+            "args": g.rows.map_each(r -> g.cols.map_each(c -> r.get(c))).flatten()
+          })
+          let del_chunks = if $dels.length() == 0 { [] } else { range(0, (($dels.length() + 999) / 1000).floor().int64()).map_each(k -> $dels.slice(k * 1000, [(k + 1) * 1000, $dels.length()].min())) }
+          let deletes = $del_chunks.map_each(rows -> {
+            "kind": "delete", "table": $t, "rows": rows.length(),
+            "sql": "DELETE FROM " + $q + $t + $q + " WHERE (" + $pk.map_each(c -> $q + c + $q).join(",") + ") IN (" +
+                   rows.map_each(r -> $pkph).join(",") + ")",
+            "args": rows.map_each(r -> $pk.map_each(c -> r.get(c))).flatten()
+          })
+          root = $upserts.concat($deletes)
+        }
+        let failed = this.filter(m -> m.__failed != null)
+        let stmts = if $failed.length() > 0 { throw("a change in this batch failed: " + $failed.index(0).__failed) } else { this }.map_each(c -> c.table).unique().map_each(t -> {"table": t, "changes": this.filter(c -> c.table == t)}.apply("table_statements")).flatten()
+        root = if $stmts.length() == 0 { throw("batch produced no statements") } else { {
+          # One round trip: the statements run in order on one connection
+          # (multiStatements=true). Each is idempotent, so a retry after a
+          # partial failure re-applies the same end state.
+          "sql": $stmts.map_each(s -> s.sql).join(";\n"),
+          "args": $stmts.map_each(s -> s.args).flatten(),
+          "rows": $stmts.map_each(s -> s.rows).sum(),
+          "statements": $stmts.map_each(s -> {"table": s.table, "kind": s.kind, "rows": s.rows})
+        } }
+
+    - label: rows_submitted
+      metric:
+        type: counter_by
+        name: cdc_rows_submitted
+        labels:
+          target: tidb
+        value: '${! json("rows") }'
+
+output:
+  label: tidb
+  switch:
+    cases:
+      # Never skip a change. If any step above failed, reject the batch: the
+      # partitions stop, lag and the error are visible, and the changes are
+      # retried in order once the cause is fixed.
+      - check: errored()
+        output:
+          reject: 'apply-tidb could not translate a batch: ${! error() }'
+      - output:
+          sql_raw:
+            driver: mysql
+            dsn: "${TIDB_DSN}"
+            unsafe_dynamic_query: true
+            # not_empty() turns a missing statement into an error, not a no-op.
+            query: '${! json("sql").not_empty() }'
+            args_mapping: root = this.args
+            conn_max_open: 8
+            max_in_flight: ${APPLY_MAX_IN_FLIGHT:8}
+
+metrics:
+  prometheus:
+    use_histogram_timing: true
+    histogram_buckets: [0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60]
+
+logger:
+  level: ${LOG_LEVEL:INFO}
+  format: logfmt

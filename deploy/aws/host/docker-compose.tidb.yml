@@ -1,0 +1,100 @@
+# Self-managed TiDB on the demo host (tidb_mode = "ec2"): PD, TiKV, TiDB and
+# TiCDC, single replica, same flags and config files as the local stack.
+# Started by setup.sh with REPO_DIR and TIDB_VERSION from /etc/tidbcdc.env.
+# Only TiDB SQL (4000) listens beyond localhost; the security group limits
+# it to the app VPC and the Redpanda network.
+name: tidb
+
+services:
+  pd:
+    image: pingcap/pd:${TIDB_VERSION:-v8.5.8}
+    restart: unless-stopped
+    command:
+      - --name=pd
+      - --client-urls=http://0.0.0.0:2379
+      - --peer-urls=http://0.0.0.0:2380
+      - --advertise-client-urls=http://pd:2379
+      - --advertise-peer-urls=http://pd:2380
+      - --initial-cluster=pd=http://pd:2380
+      - --data-dir=/data/pd
+      - --config=/etc/pd.toml
+      - --log-level=warn
+    volumes:
+      - ${REPO_DIR:-/opt/tidbcdc/repo}/config/tidb/pd.toml:/etc/pd.toml:ro
+      - pd-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:2379/pd/api/v1/health | grep -q '\"health\": true'"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+
+  tikv:
+    image: pingcap/tikv:${TIDB_VERSION:-v8.5.8}
+    restart: unless-stopped
+    ulimits: { nofile: { soft: 1000000, hard: 1000000 } }
+    command:
+      - --addr=0.0.0.0:20160
+      - --advertise-addr=tikv:20160
+      - --status-addr=0.0.0.0:20180
+      - --advertise-status-addr=tikv:20180
+      - --data-dir=/data/tikv
+      - --pd=pd:2379
+      - --config=/etc/tikv.toml
+      - --log-level=warn
+    volumes:
+      - ${REPO_DIR:-/opt/tidbcdc/repo}/config/tidb/tikv.toml:/etc/tikv.toml:ro
+      - tikv-data:/data
+    depends_on:
+      pd: { condition: service_healthy }
+
+  tidb:
+    image: pingcap/tidb:${TIDB_VERSION:-v8.5.8}
+    restart: unless-stopped
+    command:
+      - --store=tikv
+      - --path=pd:2379
+      - --advertise-address=tidb
+      - --config=/etc/tidb.toml
+      - -L=warn
+    volumes:
+      - ${REPO_DIR:-/opt/tidbcdc/repo}/config/tidb/tidb.toml:/etc/tidb.toml:ro
+    ports: ["0.0.0.0:4000:4000", "127.0.0.1:10080:10080"]
+    depends_on:
+      tikv: { condition: service_started }
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:10080/status >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  ticdc:
+    image: pingcap/ticdc:${TIDB_VERSION:-v8.5.8}
+    restart: unless-stopped
+    entrypoint: ["/cdc"]
+    command:
+      - server
+      - --pd=http://pd:2379
+      - --addr=0.0.0.0:8300
+      - --advertise-addr=ticdc:8300
+      - --data-dir=/data/ticdc
+      - --log-level=warn
+      - --tz=UTC
+    volumes:
+      - ticdc-data:/data
+      - ${REPO_DIR:-/opt/tidbcdc/repo}/config/ticdc/changefeed.toml:/config/changefeed.toml:ro
+      # Redpanda Cloud brokers present Let's Encrypt certificates; give the
+      # TiCDC sink the host's public CA bundle regardless of the image.
+      - /etc/pki/tls/certs/ca-bundle.crt:/etc/ssl/certs/ca-certificates.crt:ro
+    ports: ["127.0.0.1:8300:8300"]
+    depends_on:
+      tidb: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8300/api/v2/health >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+
+volumes:
+  pd-data:
+  tikv-data:
+  ticdc-data:

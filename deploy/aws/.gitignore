@@ -1,0 +1,9 @@
+# Derived from connect/ by render-pipelines.sh
+rendered/
+# Terraform working files and state (state holds generated passwords)
+terraform/.terraform/
+terraform/*.tfstate
+terraform/*.tfstate.*
+terraform/terraform.tfvars
+terraform/*.tfplan
+terraform/crash.log

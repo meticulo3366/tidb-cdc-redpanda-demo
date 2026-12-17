@@ -1,0 +1,8 @@
+[storage]
+reserve-space = "0MB"
+
+[storage.block-cache]
+capacity = "1GB"
+
+[raftstore]
+capacity = "0"

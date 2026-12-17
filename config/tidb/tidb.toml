@@ -1,0 +1,5 @@
+[performance]
+txn-total-size-limit = 1073741824
+
+[log]
+level = "warn"

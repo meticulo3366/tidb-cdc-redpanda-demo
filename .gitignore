@@ -1,0 +1,34 @@
+# Secrets: never commit a Redpanda license, certificates or credentials
+license/*
+!license/README.md
+*.license
+certs/generated/
+*.pem
+*.key
+*.crt
+.env
+.env.*
+!.env.example
+
+# Rendered at runtime by tools/factory.py and deploy/aws/render-pipelines.sh
+connect/generated/*
+!connect/generated/.gitkeep
+config/generated/*
+!config/generated/.gitkeep
+deploy/aws/rendered/
+
+# Terraform
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.plan
+tf.plan
+crash.log
+*.auto.tfvars
+terraform.tfvars
+
+# Local
+logs/
+__pycache__/
+.DS_Store

@@ -1,0 +1,25 @@
+tests:
+  - name: insert and delete in one batch become one statement with PII masked; watermarks dropped
+    target_processors: '../fanout-reporting.yaml#/pipeline/processors'
+    input_batch:
+      - content: '{"id":0,"database":"ledger","table":"customers","pkNames":["customer_id"],"isDdl":false,"type":"INSERT","es":1797463677329,"ts":1797463678178,"sql":"","sqlType":{},"mysqlType":{"customer_id":"bigint","full_name":"varchar","email":"varchar","tax_id":"varchar","updated_at":"timestamp","_applied_at":"timestamp","_src_commit_ms":"bigint"},"old":null,"data":[{"customer_id":"7","full_name":"Customer 7","email":"customer7@example.com","tax_id":"123456789","updated_at":"2026-12-16 23:27:57.343984","_applied_at":"2026-12-16 23:27:57.400000","_src_commit_ms":"1797463677300"}],"_tidb":{"commitTs":471194318229733382}}'
+      - content: '{"id":0,"database":"","table":"","pkNames":null,"isDdl":false,"type":"TIDB_WATERMARK","es":1797463669031,"ts":1797463670180,"data":null,"_tidb":{"watermarkTs":471194316054462471}}'
+      - content: '{"id":0,"database":"ledger","table":"customers","pkNames":["customer_id"],"isDdl":false,"type":"DELETE","es":1797463677330,"ts":1797463678178,"sql":"","sqlType":{},"mysqlType":{"customer_id":"bigint","full_name":"varchar","email":"varchar","tax_id":"varchar","updated_at":"timestamp","_applied_at":"timestamp","_src_commit_ms":"bigint"},"old":null,"data":[{"customer_id":"8","full_name":"Customer 8","email":"c8@example.com","tax_id":"987654321","updated_at":"2026-12-16 23:27:57.343984","_applied_at":"2026-12-16 23:27:57.400000","_src_commit_ms":"1"}],"_tidb":{"commitTs":471194318229733383}}'
+      - content: '{"table":"transactions","pkNames":["txn_id"],"isDdl":false,"type":"UPDATE","es":1,"mysqlType":{"txn_id":"bigint","amount":"decimal(18,2)"},"data":[{"txn_id":"1","amount":"1500.00"}]}'
+    output_batches:
+      - - json_equals:
+            sql: 'WITH s0 AS (INSERT INTO ledger."customers" ("_src_commit_ms","_tidb_applied_at","_tidb_commit_ms","customer_id","email_sha256","full_name","tax_id_last4","updated_at") VALUES ($1::bigint,$2::timestamptz,$3::bigint,$4::bigint,$5,$6,$7,$8::timestamptz) ON CONFLICT ("customer_id") DO UPDATE SET "_src_commit_ms"=EXCLUDED."_src_commit_ms","_tidb_applied_at"=EXCLUDED."_tidb_applied_at","_tidb_commit_ms"=EXCLUDED."_tidb_commit_ms","email_sha256"=EXCLUDED."email_sha256","full_name"=EXCLUDED."full_name","tax_id_last4"=EXCLUDED."tax_id_last4","updated_at"=EXCLUDED."updated_at"), s1 AS (DELETE FROM ledger."customers" WHERE ("customer_id") IN (($9::bigint))), s2 AS (INSERT INTO ledger."transactions" ("_tidb_applied_at","_tidb_commit_ms","amount","amount_band","txn_id") VALUES ($10::timestamptz,$11::bigint,$12::numeric,$13,$14::bigint) ON CONFLICT ("txn_id") DO UPDATE SET "_tidb_applied_at"=EXCLUDED."_tidb_applied_at","_tidb_commit_ms"=EXCLUDED."_tidb_commit_ms","amount"=EXCLUDED."amount","amount_band"=EXCLUDED."amount_band") SELECT 1'
+            args: ["1797463677300", "2026-12-16 23:27:57.400000", 1797463677329, "7", "bb4c2658f93b9cd37a20ac6eeb66555c1028f5ad8e6e08fb052abbba813ab9c2", "Customer 7", "6789", "2026-12-16 23:27:57.343984", "8", null, 1, "1500.00", "large", "1"]
+            rows: 3
+            statements:
+              - { table: customers, kind: upsert, rows: 1 }
+              - { table: customers, kind: delete, rows: 1 }
+              - { table: transactions, kind: upsert, rows: 1 }
+
+  - name: a failure on any message fails the whole batch
+    target_processors: '../fanout-reporting.yaml#/pipeline/processors'
+    input_batch:
+      - content: '{"table":"risk_scores","pkNames":["account_id"],"isDdl":false,"type":"UPDATE","es":1,"mysqlType":{"account_id":"bigint","score":"int"},"data":[{"account_id":"1","score":"5"}]}'
+      - content: '{"table":"risk_scores","pkNames":["account_id"],"isDdl":false,"type":"UPDATE","es":"not-a-number","mysqlType":{"account_id":"bigint","score":"int"},"data":[{"account_id":"2","score":"6"}]}'
+    output_batches:
+      - - bloblang: 'errored() && error().contains("a change in this batch failed")'

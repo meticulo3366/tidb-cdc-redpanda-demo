@@ -1,0 +1,92 @@
+# msk-ingest: Amazon MSK (mutual TLS) -> TiDB
+#
+#   MSK topic payments.card-authorizations --redpanda input, TLS client cert-->
+#   map event to row --> sql_insert into TiDB card_authorizations
+#
+# The client certificate's subject is the Kafka principal MSK authorizes.
+# Locally the certificates come from scripts/gen-certs.sh; in Redpanda Cloud
+# the same fields read the secrets MSK_CA_PEM, MSK_CLIENT_CERT_PEM and
+# MSK_CLIENT_KEY_PEM (see deploy/aws/render-pipelines.sh).
+#
+# Delivery: at-least-once. The insert is idempotent on auth_id, so a replay
+# after a crash or rebalance cannot create duplicates. Unreadable events are
+# rejected (the partition stops), never dropped.
+
+http:
+  address: 0.0.0.0:4195
+
+input:
+  label: msk
+  redpanda:
+    seed_brokers: [ "${MSK_BROKERS}" ]
+    topics: [ "${MSK_TOPIC:payments.card-authorizations}" ]
+    consumer_group: ${MSK_GROUP:tidb-card-authorizations}
+    start_offset: earliest
+    # Fail over fast: a crashed consumer's partitions move after 10s.
+    session_timeout: 10s
+    rebalance_timeout: 15s
+    heartbeat_interval: 1s
+    commit_period: 1s
+    tls:
+      enabled: true
+      root_cas: "${MSK_CA_PEM}"
+      client_certs:
+        - cert: "${MSK_CLIENT_CERT_PEM}"
+          key: "${MSK_CLIENT_KEY_PEM}"
+
+pipeline:
+  processors:
+    - label: to_row
+      mapping: |
+        # Validate here so a bad event is rejected on its own, before output
+        # batching mixes it with other partitions' events.
+        root.auth_id = if this.auth_id.or("").length() == 36 { this.auth_id } else { throw("auth_id must be a 36-character UUID") }
+        root.account_id = this.account_id.number()
+        root.amount = this.amount.string()
+        root.merchant = if this.merchant.or("").length() <= 64 { this.merchant.not_empty() } else { throw("merchant longer than 64 characters") }
+        root.mcc = if this.mcc.or("").length() == 4 { this.mcc } else { throw("mcc must be 4 characters") }
+        root.decision = if ["approved", "declined"].contains(this.decision) { this.decision } else { throw("unknown decision") }
+        root.event_ms = this.event_ms.number()
+        root.partition = @kafka_partition
+        root.offset = @kafka_offset
+    - label: hop_latency
+      metric:
+        type: timing
+        name: cdc_hop_latency
+        labels:
+          hop: msk_to_tidb
+        value: '${! ((timestamp_unix_milli() - json("event_ms").number()) * 1000000).int64().catch(0) }'
+
+output:
+  label: tidb
+  switch:
+    cases:
+      # Never skip an event: an unreadable event stops its partition and is
+      # logged, instead of being dropped. (A dead-letter topic is the
+      # alternative when one bad producer must not hold up a partition.)
+      - check: errored()
+        output:
+          reject: 'msk-ingest could not read the event at partition ${! @kafka_partition } offset ${! @kafka_offset }: ${! error() }'
+      - output:
+          sql_insert:
+            driver: mysql
+            dsn: "${TIDB_DSN}"
+            table: card_authorizations
+            columns: [ auth_id, account_id, amount, merchant, mcc, decision, event_ms, _src_partition, _src_offset ]
+            args_mapping: |
+              root = [ this.auth_id, this.account_id, this.amount, this.merchant, this.mcc,
+                       this.decision, this.event_ms, this.partition, this.offset ]
+            suffix: ON DUPLICATE KEY UPDATE auth_id = auth_id
+            max_in_flight: 4
+            batching:
+              count: 1000
+              period: 50ms
+
+metrics:
+  prometheus:
+    use_histogram_timing: true
+    histogram_buckets: [0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60]
+
+logger:
+  level: ${LOG_LEVEL:INFO}
+  format: logfmt

@@ -1,0 +1,38 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pipelines:
+    name: Lint and unit-test Connect pipelines
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Render the CDC pipeline template for linting
+        run: |
+          mkdir -p connect/generated
+          sed -e 's/@@TABLES_YAML@@/      - accounts/' \
+              -e 's/@@PK_MAP@@/{"accounts":["account_id"]}/' \
+              -e 's/@@TABLE_COUNT@@/1/' -e 's/@@GENERATED_AT@@/ci/' \
+              connect/templates/cdc-aurora.yaml.tmpl > connect/generated/cdc-aurora.yaml
+      - run: make lint
+      - run: make test-pipelines
+
+  scripts:
+    name: Script and tool syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: for f in scripts/*.sh load/*.sh sql/*/*.sh; do bash -n "$f"; done
+      - run: python3 -m py_compile tools/*.py
+      - run: docker compose config --quiet
+      - name: No secrets tracked
+        run: |
+          if git ls-files | grep -E '(\.license$|\.pem$|\.key$|\.crt$|^\.env$|^license/[^R])'; then
+            echo "secret material is tracked"; exit 1
+          fi
