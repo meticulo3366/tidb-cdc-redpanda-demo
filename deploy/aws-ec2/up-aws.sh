@@ -30,7 +30,7 @@ ok "logical replication is on"
 log "pipeline factory: reading the Aurora catalog"
 tools tools/factory.py
 
-log "creating topics (Redpanda) and the MSK topic (mutual TLS)"
+log "creating topics (Redpanda${BYOC_BROKERS:+ BYOC}) and the MSK topic (mutual TLS)"
 dc --profile init run --rm -T redpanda-init
 docker run --rm -v "$ROOT/certs/generated:/certs:ro" apache/kafka:4.1.1 \
   /opt/kafka/bin/kafka-topics.sh --bootstrap-server "$MSK_BROKERS" \
@@ -45,6 +45,10 @@ if [[ -s config/generated/reporting-scale.sql ]]; then
 fi
 dc --profile init run --rm -T ticdc-changefeed
 
-log "starting pipelines"
-dc --profile pipelines up -d --wait --wait-timeout 180
-ok "pipelines running against Aurora ($AURORA_HOST) and MSK"
+if [[ -n "${BYOC_BROKERS:-}" ]]; then
+  ok "BYOC mode: the pipelines run on the Redpanda BYOC cluster (deploy/aws-ec2/byoc.sh deploys them)"
+else
+  log "starting pipelines"
+  dc --profile pipelines up -d --wait --wait-timeout 180
+  ok "pipelines running against Aurora ($AURORA_HOST) and MSK"
+fi

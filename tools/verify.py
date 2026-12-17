@@ -186,8 +186,16 @@ def _kafka_conf(cluster, group):
             "ssl.key.location": str(CERTS / "client.key"),
             "group.id": group, "enable.auto.commit": False,
         }
-    return {"bootstrap.servers": os.environ.get("REDPANDA_BROKERS", "redpanda-0:9092"),
+    conf = {"bootstrap.servers": os.environ.get("REDPANDA_BROKERS", "redpanda-0:9092"),
             "group.id": group, "enable.auto.commit": False}
+    if os.environ.get("REDPANDA_SASL_USER"):
+        # A Redpanda Cloud cluster (BYOC mode): TLS with public certificates
+        # and SCRAM. Read-only: backlog() fetches committed offsets only.
+        conf.update({"security.protocol": "SASL_SSL", "sasl.mechanism": "SCRAM-SHA-256",
+                     "sasl.username": os.environ["REDPANDA_SASL_USER"],
+                     "sasl.password": os.environ["REDPANDA_SASL_PASSWORD"],
+                     "ssl.ca.location": os.environ.get("REDPANDA_CA_LOCATION", "/etc/ssl/certs/ca-certificates.crt")})
+    return conf
 
 
 # (cluster, consumer group, topic prefix) for every consumer in the flow
@@ -232,18 +240,50 @@ def backlog():
 WATERMARK_SLACK = int(os.environ.get("VERIFY_WATERMARK_SLACK", "0"))  # 0 = derive from partitions
 
 
+TICDC_URL = os.environ.get("TICDC_URL", "http://ticdc:8300")
+CHANGEFEED = os.environ.get("CHANGEFEED_ID", "ledger-to-redpanda")
+
+
+def changefeed_checkpoint_ms():
+    """The TiCDC changefeed's checkpoint in ms since the epoch, or None.
+
+    Consumer lag alone cannot see a stalled changefeed: if TiCDC stops
+    emitting, the tidb.ledger.* topics stop growing and the fanout's lag is 0
+    while reporting falls behind TiDB."""
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"{TICDC_URL}/api/v2/changefeeds/{CHANGEFEED}/status", timeout=5) as r:
+            return int(json.load(r)["checkpoint_ts"]) >> 18
+    except Exception:
+        return None
+
+
 def wait_for_drain(conns, tables, timeout):
-    print(f"{BOLD}Waiting for every hop to drain{RESET} (consumer lag at 0, row counts stable)")
+    print(f"{BOLD}Waiting for every hop to drain{RESET} (consumer lag at 0, changefeed caught up, row counts stable)")
     start, prev, stable = time.time(), None, 0
     while time.time() - start < timeout:
         cur = counts(conns, tables)
-        lags, _ = backlog()
+        try:
+            lags, _ = backlog()
+        except Exception as e:  # confluent_kafka.KafkaException
+            # Leadership moves right after topics are created or a broker
+            # restarts (NOT_LEADER_FOR_PARTITION): not drained yet, read again.
+            err = e.args[0].str() if e.args and hasattr(e.args[0], "str") else str(e)
+            print(f"  {int(time.time() - start):>4}s  lag unavailable ({err}); retrying", flush=True)
+            prev, stable = None, 0
+            time.sleep(3)
+            continue
+        cp = changefeed_checkpoint_ms()
+        # Every TiDB change committed before this check started has been emitted.
+        cdc_behind = max(0, start - cp / 1000) if cp is not None else 0
         slack = WATERMARK_SLACK or 2 * max(1, backlog.tidb_partitions)
         drained = (lags.get("apply-tidb", 1) == 0 and lags.get("tidb-card-authorizations", 1) == 0
-                   and lags.get("fanout-reporting", slack + 1) <= slack)
+                   and lags.get("fanout-reporting", slack + 1) <= slack and cdc_behind == 0)
         stable = stable + 1 if (cur == prev and drained) else 0
         tot = [sum(v[i] or 0 for v in cur.values()) for i in range(3)]
         lag_txt = "  ".join(f"{g} {v:,}" for g, v in lags.items())
+        if cdc_behind:
+            lag_txt += f"  ticdc {int(cdc_behind)}s behind"
         print(f"  {int(time.time() - start):>4}s  aurora {tot[0]:>11,}  tidb {tot[1]:>11,}  reporting {tot[2]:>11,}   lag: {lag_txt}", flush=True)
         if stable >= 2:
             return True

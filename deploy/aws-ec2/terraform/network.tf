@@ -43,6 +43,13 @@ resource "aws_route_table" "public" {
     cidr_block = "0.0.0.0/0"
     gateway_id = aws_internet_gateway.this.id
   }
+  dynamic "route" {
+    for_each = local.byoc_cidrs
+    content {
+      cidr_block                = route.value
+      vpc_peering_connection_id = aws_vpc_peering_connection.byoc[0].id
+    }
+  }
   tags = { Name = "${var.name}-public" }
 }
 
@@ -62,6 +69,18 @@ resource "aws_security_group" "host" {
     protocol    = "tcp"
     cidr_blocks = [var.admin_cidr]
   }
+  # With BYOC: the managed pipelines write to TiDB and reporting PostgreSQL,
+  # which the host publishes on its private IP (docker-compose.byoc.yml).
+  dynamic "ingress" {
+    for_each = { for p in [4000, 15433] : tostring(p) => p if local.byoc }
+    content {
+      description = "Redpanda BYOC pipelines"
+      from_port   = ingress.value
+      to_port     = ingress.value
+      protocol    = "tcp"
+      cidr_blocks = local.byoc_cidrs
+    }
+  }
   egress {
     from_port   = 0
     to_port     = 0
@@ -80,6 +99,16 @@ resource "aws_security_group" "aurora" {
     protocol        = "tcp"
     security_groups = [aws_security_group.host.id]
   }
+  dynamic "ingress" {
+    for_each = local.byoc_cidrs
+    content {
+      description = "Redpanda BYOC pipelines"
+      from_port   = 5432
+      to_port     = 5432
+      protocol    = "tcp"
+      cidr_blocks = [ingress.value]
+    }
+  }
 }
 
 resource "aws_security_group" "msk" {
@@ -91,5 +120,15 @@ resource "aws_security_group" "msk" {
     to_port         = 9094
     protocol        = "tcp"
     security_groups = [aws_security_group.host.id]
+  }
+  dynamic "ingress" {
+    for_each = local.byoc_cidrs
+    content {
+      description = "Redpanda BYOC pipelines"
+      from_port   = 9094
+      to_port     = 9094
+      protocol    = "tcp"
+      cidr_blocks = [ingress.value]
+    }
   }
 }

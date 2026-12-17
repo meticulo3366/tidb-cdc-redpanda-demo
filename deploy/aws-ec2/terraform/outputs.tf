@@ -41,3 +41,11 @@ output "client_key_pem" {
   value     = tls_private_key.client.private_key_pem
   sensitive = true
 }
+
+output "host_private_ip" {
+  value = aws_instance.host.private_ip
+}
+
+output "byoc_peering_id" {
+  value = local.byoc ? aws_vpc_peering_connection.byoc[0].id : ""
+}

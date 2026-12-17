@@ -78,4 +78,5 @@ clean: ## Stop everything and delete all data volumes and generated files
 	@$(DC) --profile pipelines --profile load --profile tools --profile init down -v --remove-orphans
 	@find connect/generated config/generated -type f ! -name .gitkeep -delete
 
-reset: clean up ## Fresh start: clean, then up
+reset: ## Fresh start: clean, then up (AWS mode: also resets Aurora and MSK)
+	@if grep -qs '^AURORA_HOST=' .env; then deploy/aws-ec2/reset-aws.sh; else $(MAKE) --no-print-directory clean up; fi

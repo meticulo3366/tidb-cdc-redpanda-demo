@@ -46,15 +46,22 @@ rsync -az --delete -e "ssh -i $KEY -o StrictHostKeyChecking=accept-new" \
   --exclude .git --exclude '.terraform' --exclude '*.tfstate*' --exclude 'tf.plan' \
   --exclude 'terraform.tfvars' --exclude 'certs/generated' --exclude 'license/*.license' \
   --exclude 'connect/generated/*.yaml' --exclude 'config/generated/*.*' --exclude 'deploy/aws/rendered' \
-  --exclude '.env' --exclude '__pycache__' \
+  --exclude '.env' --exclude '.env.byoc' --exclude '__pycache__' \
   "$ROOT/" "ubuntu@$HOST:tidb-cdc-redpanda-demo/"
-"${SSH[@]}" 'mkdir -p tidb-cdc-redpanda-demo/certs/generated tidb-cdc-redpanda-demo/license && chmod 700 tidb-cdc-redpanda-demo/certs/generated'
+"${SSH[@]}" 'mkdir -p tidb-cdc-redpanda-demo/certs/generated tidb-cdc-redpanda-demo/license'
 scp -q -i "$KEY" "$LICENSE" "ubuntu@$HOST:tidb-cdc-redpanda-demo/license/redpanda.license"
 scp -q -i "$KEY" "$CERTS/client.key" "$CERTS/client.crt" "$CERTS/client.pk8.key" "$CERTS/client.pem" \
   "$CERTS/msk-client.properties" "ubuntu@$HOST:tidb-cdc-redpanda-demo/certs/generated/"
 scp -q -i "$KEY" "$CERTS/env" "ubuntu@$HOST:tidb-cdc-redpanda-demo/.env"
-# Real MSK brokers present public ACM certificates: trust the system roots.
-"${SSH[@]}" 'cd tidb-cdc-redpanda-demo && cp /etc/ssl/certs/ca-certificates.crt certs/generated/ca.crt && chmod 600 .env license/redpanda.license certs/generated/*'
+# BYOC mode (deploy/aws-ec2/byoc.sh) survives a push: re-apply its settings.
+"${SSH[@]}" 'cd tidb-cdc-redpanda-demo && [ ! -f .env.byoc ] || { grep -vE "^(COMPOSE_FILE|HOST_PRIVATE_IP|BYOC_[A-Z]+|REPORTING_(WRITER_)?PASSWORD)=" .env > .env.new && cat .env.byoc >> .env.new && mv .env.new .env; }'
+# Real MSK brokers present public ACM certificates, which chain to the Amazon
+# and Starfield roots. Trust only those: the whole system bundle (~170 KB) is
+# too large to pass to a pipeline as one environment variable.
+"${SSH[@]}" 'cd tidb-cdc-redpanda-demo && cat /etc/ssl/certs/Amazon_Root_CA_[1-4].pem /etc/ssl/certs/Starfield_Services_Root_Certificate_Authority_-_G2.pem > certs/generated/ca.crt && chmod 600 .env && chmod 755 certs/generated && chmod 644 license/redpanda.license certs/generated/*'
+# The Connect containers run as a non-root user and read the license and the
+# MSK client material through bind mounts, so those files stay readable (644)
+# on this single-purpose host; only .env (database passwords) is 600.
 
 [[ "${1:-}" == "--sync" ]] && { echo "synced"; exit 0; }
 echo "==> bringing the stack up on the host"

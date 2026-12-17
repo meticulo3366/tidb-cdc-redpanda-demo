@@ -26,6 +26,9 @@ YAML
           key: "${MSK_CLIENT_KEY_PEM}"
 YAML
   fi
+  # mktemp -d is private (0700); the Connect image runs as a non-root user,
+  # which must be able to read the mounted config on a Linux host.
+  chmod 755 "$cfg"; chmod 644 "$cfg/probe.yaml"
   docker run --rm --network tidbcdc_default -e MSK_BROKERS="${MSK_BROKERS:-msk:9094}" -v "$cfg:/c:ro" -v "$ROOT/certs/generated:/certs:ro" \
     --entrypoint /bin/sh redpandadata/connect:4.123.0 -c \
     'export MSK_CA_PEM="$(cat /certs/ca.crt)" MSK_CLIENT_CERT_PEM="$(cat /certs/client.crt)" MSK_CLIENT_KEY_PEM="$(cat /certs/client.key)"; timeout 12 /redpanda-connect run --log.level warn /c/probe.yaml' 2>&1 \

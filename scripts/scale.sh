@@ -23,6 +23,10 @@ log "reloading cdc-aurora with the new table list (same pipeline, resumes from i
 dc --profile pipelines up -d --force-recreate cdc-aurora >/dev/null 2>&1
 wait_for "cdc-aurora ready" 120 curl -sf http://127.0.0.1:4195/ready
 
+log "waiting for TiCDC to replicate the new tables' DDL (one statement at a time: a few minutes for 200)"
+changefeed_catch_up 900 || die "the TiCDC changefeed has not caught up after 900 s (cdc cli changefeed query)"
+ok "changefeed caught up"
+
 tables=$(python3 -c "import json;print(len(json.load(open('config/generated/catalog.json'))['tables']))")
 topics=$(wc -l < config/generated/topics.txt | tr -d ' ')
 pipelines=$(dc --profile pipelines ps --services --status running | grep -cE '^(cdc-aurora|apply-tidb|msk-ingest|fanout-reporting)$')

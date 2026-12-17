@@ -7,8 +7,10 @@ set -euo pipefail
 FILE=/generated/topics.txt
 [[ -s "$FILE" ]] || { echo "no topics file at $FILE; run make factory" >&2; exit 1; }
 
-rpk cluster config set topic_partitions_per_shard 20000 >/dev/null
-rpk cluster config set auto_create_topics_enabled false >/dev/null
+if [[ -z "${RPK_USER:-}" ]]; then
+  rpk cluster config set topic_partitions_per_shard 20000 >/dev/null
+  rpk cluster config set auto_create_topics_enabled false >/dev/null
+fi # A Redpanda Cloud cluster (RPK_USER set) manages its own cluster config.
 
 existing=$(rpk topic list --format json | grep -o '"name":"[^"]*"' | cut -d'"' -f4 | sort -u || true)
 created=0; total=0

@@ -26,6 +26,42 @@ tidb_sql() { docker run --rm -i --network tidbcdc_default mysql:8.4 mysql -h tid
 aurora_sql() { docker compose exec -T aurora psql -U ledger_admin -d ledger "$@"; }
 reporting_sql() { docker compose exec -T reporting psql -U analytics_admin -d analytics "$@"; }
 
+# TiCDC changefeed checkpoint, in ms since the epoch (a TSO's physical part).
+CHANGEFEED_ID=ledger-to-redpanda
+cdc_cli() { docker compose exec -T ticdc /cdc cli changefeed "$@" --server=http://127.0.0.1:8300 --changefeed-id="$CHANGEFEED_ID"; }
+changefeed_checkpoint_ms() {
+  local tso
+  tso=$(cdc_cli query 2>/dev/null | grep -m1 '"checkpoint_tso"' | tr -dc '0-9')
+  [[ -n "$tso" ]] && echo $(( tso >> 18 ))
+}
+
+# changefeed_catch_up <timeout-seconds>: wait until the changefeed has emitted
+# every TiDB change committed before the call. TiCDC applies DDL one statement
+# at a time, each behind a barrier that flushes every table first, so a burst
+# of 200 CREATE TABLE statements takes several minutes while the checkpoint
+# creeps forward (consumer lag reads 0 meanwhile). If the checkpoint does not
+# move at all for 60 s, pause and resume the changefeed, which restarts it
+# from its checkpoint (at-least-once: the fanout re-applies idempotently).
+changefeed_catch_up() {
+  local timeout=${1:-300} start=$SECONDS since=$SECONDS target cp last=""
+  target=$(( $(date +%s) * 1000 ))
+  while (( SECONDS - start < timeout )); do
+    cp=$(changefeed_checkpoint_ms || true)
+    [[ -n "$cp" ]] && (( cp >= target )) && return 0
+    if [[ "$cp" != "$last" ]]; then
+      last=$cp; since=$SECONDS
+    elif (( SECONDS - since >= 60 )); then
+      warn "the TiCDC changefeed checkpoint has not moved for 60 s; restarting the changefeed from its checkpoint"
+      cdc_cli pause >/dev/null 2>&1 || true
+      sleep 3
+      cdc_cli resume >/dev/null 2>&1 || true
+      since=$SECONDS
+    fi
+    sleep 3
+  done
+  return 1
+}
+
 # wait_for "<description>" <timeout-seconds> <command...>
 wait_for() {
   local desc="$1" timeout="$2"; shift 2

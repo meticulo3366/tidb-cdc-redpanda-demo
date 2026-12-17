@@ -60,3 +60,9 @@ variable "msk_broker_instance_type" {
   type    = string
   default = "kafka.t3.small"
 }
+
+variable "byoc_network_id" {
+  description = "Optional. The Redpanda Cloud network ID (rpk cloud network list) of a BYOC cluster in this account and region. When set, its VPC is peered with this one and Aurora, MSK, TiDB and reporting PostgreSQL accept connections from it, so the cluster's managed pipelines can reach them (see ../README.md, \"Run the pipelines on Redpanda BYOC\")."
+  type        = string
+  default     = ""
+}
