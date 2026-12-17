@@ -123,7 +123,10 @@ The demo stack costs about $42 per day at AWS list prices. The BYOC cluster's
 own AWS resources add roughly $20 to $25 per day by estimate, plus Redpanda's charges.
 The full walkthrough, every command and the teardown are in
 [docs/DEPLOY.md](docs/DEPLOY.md). What to show and say is in
-[docs/DEMO.md](docs/DEMO.md).
+[docs/DEMO.md](docs/DEMO.md). To run a proof of concept against your own
+Aurora, TiDB and MSK, follow
+[docs/PROOF-OF-CONCEPT.md](docs/PROOF-OF-CONCEPT.md): the commands above
+build and reset a demo stack, and must never point at real systems.
 
 ## Documentation map
 
@@ -132,6 +135,7 @@ The full walkthrough, every command and the teardown are in
 | [docs/SETUP.md](docs/SETUP.md) | One-time setup: tools, AWS credentials, SSH key, the BYOC cluster, Terraform variables |
 | [docs/DEPLOY.md](docs/DEPLOY.md) | Deploying, verifying, running the benchmarks, operating, switching modes and tearing down on AWS, with costs |
 | [docs/DEMO.md](docs/DEMO.md) | The demo on Redpanda BYOC: what to show, what to run, what to say |
+| [docs/PROOF-OF-CONCEPT.md](docs/PROOF-OF-CONCEPT.md) | A proof of concept with your platform team and PingCAP: who does what, the setup on your own Aurora, TiDB and MSK, success criteria, and what never to run against real systems |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Cloud benchmark results and how to reproduce them |
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Symptoms and fixes, from Terraform to managed pipelines |
 | [docs/FAQ.md](docs/FAQ.md) | Questions about networking, mutual TLS to MSK, secrets, sizing and deployment options |

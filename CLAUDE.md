@@ -167,6 +167,13 @@ git ls-files | grep -E '(\.license$|\.pem$|\.key$|\.crt$|^\.env$|^\.env\.byoc$|t
   commands on the host all change real resources or cost money. Run them only
   with the user's go-ahead. Reading code, `bash -n`, `make help` and the
   checks above are fine.
+- **Never point the demo's lifecycle commands at a real system.** `make
+  byoc-up` runs `deploy/reset-aws.sh`, which drops Aurora's `public` schema,
+  the slot, the publication and the CDC role, and deletes MSK and BYOC
+  topics. `make load` deletes rows. A proof of concept on someone's own
+  Aurora, TiDB and MSK is built by hand, as in
+  [docs/PROOF-OF-CONCEPT.md](docs/PROOF-OF-CONCEPT.md); keep that guide in
+  step when a pipeline, a column convention or a secret name changes.
 - **Keep pipeline variable names in step with `deploy/render-pipelines.sh`.**
   Connection variables (`AURORA_DSN`, `TIDB_DSN`, `REPORTING_DSN`,
   `MSK_BROKERS`, `MSK_CA_PEM`, `MSK_CLIENT_CERT_PEM`, `MSK_CLIENT_KEY_PEM`)
