@@ -4,9 +4,10 @@
 #   map event to row --> sql_insert into TiDB card_authorizations
 #
 # The client certificate's subject is the Kafka principal MSK authorizes.
-# Locally the certificates come from scripts/gen-certs.sh; in Redpanda Cloud
+# On a laptop the certificates come from local/gen-certs.sh, on the EC2 host
+# from AWS Private CA (deploy/push.sh); in Redpanda Cloud
 # the same fields read the secrets MSK_CA_PEM, MSK_CLIENT_CERT_PEM and
-# MSK_CLIENT_KEY_PEM (see deploy/aws/render-pipelines.sh).
+# MSK_CLIENT_KEY_PEM (see deploy/render-pipelines.sh).
 #
 # Delivery: at-least-once. The insert is idempotent on auth_id, so a replay
 # after a crash or rebalance cannot create duplicates. Unreadable events are

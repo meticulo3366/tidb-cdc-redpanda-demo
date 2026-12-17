@@ -10,12 +10,12 @@ certs/generated/
 .env.*
 !.env.example
 
-# Rendered at runtime by tools/factory.py and deploy/aws/render-pipelines.sh
+# Rendered at runtime by tools/factory.py and deploy/render-pipelines.sh
 connect/generated/*
 !connect/generated/.gitkeep
 config/generated/*
 !config/generated/.gitkeep
-deploy/aws/rendered/
+deploy/rendered/
 
 # Terraform
 **/.terraform/

@@ -1,7 +1,11 @@
-# TiDB + Redpanda CDC demo: data in and out of TiDB through Redpanda.
-# Service names, ports and topics are fixed in docs/DESIGN.md.
-# Start with `make up`, not `docker compose up`: the factory renders the CDC
-# pipeline from the Aurora catalog between infrastructure and pipelines.
+# TiDB CDC with Redpanda: the host stack. On AWS it runs on the EC2 host next
+# to Aurora PostgreSQL and Amazon MSK; on a laptop, local/docker-compose.local.yml
+# adds containers that stand in for them. The .env written by deploy/push.sh
+# (AWS), deploy/byoc.sh (Redpanda BYOC) or local/up.sh (laptop) sets
+# COMPOSE_FILE and the source endpoints below, and so chooses the mode.
+# Service names, ports and topics are fixed in docs/DESIGN.md. Bring it up with
+# `make up`, not `docker compose up`: the factory renders the CDC pipeline from
+# the Aurora catalog between infrastructure and pipelines.
 
 name: tidbcdc
 
@@ -13,10 +17,10 @@ x-connect: &connect
   stop_grace_period: 30s
   environment: &connect-env
     REDPANDA_BROKERS: redpanda-0:9092,redpanda-1:9092,redpanda-2:9092
-    AURORA_DSN: postgres://cdc_reader:${CDC_PASSWORD:-demo-only-cdc}@aurora:5432/ledger?sslmode=disable
+    AURORA_DSN: postgres://cdc_reader:${CDC_PASSWORD:-demo-only-cdc}@${AURORA_HOST:?set by deploy/push.sh or local/up.sh}:5432/ledger?sslmode=${AURORA_SSLMODE:-require}
     TIDB_DSN: root@tcp(tidb:4000)/ledger?interpolateParams=true&multiStatements=true&time_zone=%27%2B00%3A00%27&maxAllowedPacket=67108864
     REPORTING_DSN: postgres://reporting_writer:${REPORTING_WRITER_PASSWORD:-demo-only-writer}@reporting:5432/analytics?sslmode=disable
-    MSK_BROKERS: msk:9094
+    MSK_BROKERS: ${MSK_BROKERS:?set by deploy/push.sh or local/up.sh}
     SEED_ACCOUNTS: ${SEED_ACCOUNTS:-50000}
     LOG_LEVEL: ${LOG_LEVEL:-INFO}
     GOMEMLIMIT: 2400MiB
@@ -52,87 +56,6 @@ x-redpanda: &redpanda
     retries: 30
 
 services:
-  # ---------------------------------------------------------------- sources
-  aurora:
-    image: postgres:17
-    restart: unless-stopped
-    command:
-      - postgres
-      - -c
-      - wal_level=logical
-      - -c
-      - max_replication_slots=20
-      - -c
-      - max_wal_senders=20
-      - -c
-      - max_connections=200
-      - -c
-      - shared_buffers=512MB
-      - -c
-      - synchronous_commit=on
-      - -c
-      - log_min_messages=warning
-    environment:
-      POSTGRES_DB: ledger
-      POSTGRES_USER: ledger_admin
-      POSTGRES_PASSWORD: ${AURORA_PASSWORD:-demo-only-aurora}
-      CDC_PASSWORD: ${CDC_PASSWORD:-demo-only-cdc}
-      SEED_CUSTOMERS: ${SEED_CUSTOMERS:-20000}
-      SEED_ACCOUNTS: ${SEED_ACCOUNTS:-50000}
-      SEED_TRANSACTIONS: ${SEED_TRANSACTIONS:-500000}
-    volumes:
-      - aurora-data:/var/lib/postgresql/data
-      - ./sql/aurora/00-init.sh:/docker-entrypoint-initdb.d/00-init.sh:ro
-      - ./sql/aurora:/sql:ro
-    ports: ["127.0.0.1:15432:5432"]
-    healthcheck:
-      # Healthy only after the seed finishes (init runs before the final start).
-      test: ["CMD-SHELL", "pg_isready -U ledger_admin -d ledger -h 127.0.0.1 && psql -U ledger_admin -d ledger -h 127.0.0.1 -tAc 'select count(*) from risk_scores' | grep -qv '^0$'"]
-      interval: 5s
-      timeout: 5s
-      retries: 120
-    deploy:
-      resources:
-        limits: { cpus: "4", memory: 3g }
-
-  msk:
-    image: apache/kafka:${KAFKA_VERSION:-4.1.1}
-    hostname: msk
-    restart: unless-stopped
-    environment:
-      KAFKA_NODE_ID: 1
-      KAFKA_PROCESS_ROLES: broker,controller
-      KAFKA_LISTENERS: CONTROLLER://:9093,CLIENT_TLS://:9094
-      KAFKA_ADVERTISED_LISTENERS: CLIENT_TLS://msk:9094
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,CLIENT_TLS:SSL
-      KAFKA_INTER_BROKER_LISTENER_NAME: CLIENT_TLS
-      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@msk:9093
-      # Mutual TLS, as on Amazon MSK with TLS client authentication.
-      KAFKA_SSL_CLIENT_AUTH: required
-      KAFKA_SSL_KEYSTORE_TYPE: PEM
-      KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/certs/broker.pem
-      KAFKA_SSL_TRUSTSTORE_TYPE: PEM
-      KAFKA_SSL_TRUSTSTORE_LOCATION: /etc/kafka/certs/ca.crt
-      KAFKA_SSL_ENDPOINT_IDENTIFICATION_ALGORITHM: https
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
-      KAFKA_LOG4J_ROOT_LOGLEVEL: WARN
-    volumes:
-      - ./certs/generated:/etc/kafka/certs:ro
-      - ./scripts/msk-client.properties:/etc/kafka/client.properties:ro
-      - msk-data:/var/lib/kafka/data
-    healthcheck:
-      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server msk:9094 --command-config /etc/kafka/client.properties >/dev/null 2>&1"]
-      interval: 5s
-      timeout: 20s
-      retries: 40
-    deploy:
-      resources:
-        limits: { cpus: "2", memory: 1500m }
-
   # --------------------------------------------------------------- redpanda
   redpanda-0:
     <<: *redpanda
@@ -408,6 +331,8 @@ services:
     entrypoint: ["/bin/bash", "/load/run.sh"]
     volumes: ["./load:/load:ro"]
     environment:
+      PGHOST: ${AURORA_HOST:?set by deploy/push.sh or local/up.sh}
+      PGSSLMODE: ${AURORA_SSLMODE:-require}
       PGPASSWORD: ${AURORA_PASSWORD:-demo-only-aurora}
       LOAD_TPS: ${LOAD_TPS:-1000}
       LOAD_CLIENTS: ${LOAD_CLIENTS:-16}
@@ -424,11 +349,11 @@ services:
     working_dir: /demo
     environment:
       DEMO_ROOT: /demo
-      AURORA_ADMIN_DSN: postgresql://ledger_admin:${AURORA_PASSWORD:-demo-only-aurora}@aurora:5432/ledger
+      AURORA_ADMIN_DSN: postgresql://ledger_admin:${AURORA_PASSWORD:-demo-only-aurora}@${AURORA_HOST:?set by deploy/push.sh or local/up.sh}:5432/ledger?sslmode=${AURORA_SSLMODE:-require}
       TIDB_HOST: tidb
       REPORTING_ADMIN_DSN: postgresql://analytics_admin:${REPORTING_PASSWORD:-demo-only-reporting}@reporting:5432/analytics
       REDPANDA_BROKERS: redpanda-0:9092,redpanda-1:9092,redpanda-2:9092
-      MSK_BROKERS: msk:9094
+      MSK_BROKERS: ${MSK_BROKERS:?set by deploy/push.sh or local/up.sh}
       PROMETHEUS_URL: http://prometheus:9090
       SCALE_TABLES: ${SCALE_TABLES:-0}
       SCOREBOARD_WINDOW: ${SCOREBOARD_WINDOW:-15}
@@ -465,9 +390,7 @@ services:
     depends_on: [prometheus]
 
 volumes:
-  aurora-data:
   reporting-data:
-  msk-data:
   redpanda-0:
   redpanda-1:
   redpanda-2:

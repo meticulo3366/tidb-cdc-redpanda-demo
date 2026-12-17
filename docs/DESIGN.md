@@ -44,11 +44,16 @@ authorization events to MSK over mTLS.
 
 ## Services (docker compose project `tidbcdc`)
 
+`docker-compose.yml` defines the host stack. On a laptop,
+`local/docker-compose.local.yml` adds the `aurora` and `msk` stand-ins. In
+BYOC mode, `deploy/docker-compose.byoc.yml` scales the brokers, Console and
+the four pipelines to 0, because Redpanda BYOC provides them.
+
 | Service | Image | Role | Host port (127.0.0.1) |
 |---|---|---|---|
-| aurora | postgres:17 | Aurora PostgreSQL stand-in, `wal_level=logical` | 15432 |
+| aurora | postgres:17 | Aurora PostgreSQL stand-in, `wal_level=logical`; laptop only, in `local/docker-compose.local.yml` | 15432 |
 | reporting | postgres:17 | Downstream analytics database | 15433 |
-| msk | apache/kafka:4.1.1 | MSK stand-in, KRaft, SSL listener 9094, client auth required | none |
+| msk | apache/kafka:4.1.1 | MSK stand-in, KRaft, SSL listener 9094, client auth required; laptop only, in `local/docker-compose.local.yml` | none |
 | redpanda-0/1/2 | redpandadata/redpanda:v26.3.2 | 3-broker cluster, RF 3 | 19092 (redpanda-0 Kafka), 19644 (admin) |
 | redpanda-init | redpandadata/redpanda:v26.3.2 | one-shot: create topics | none |
 | console | redpandadata/console:v3.15.0 | Redpanda Console | 8080 |
@@ -169,13 +174,13 @@ Adding 500 tables changes zero pipeline code and adds zero pipelines.
 | `SCOREBOARD_WINDOW`, `CORE_PARTITIONS`, `SCALE_PARTITIONS` | `15`, `12`, `1` | tools (scoreboard, factory) |
 
 The full list, with the walkthrough and image-version variables, is in
-`.env.example` and [README.md, Configuration](../README.md#configuration).
+[`.env.example`](../.env.example).
 
 Connection variables every pipeline reads (compose sets them; in Redpanda
 Cloud the same names become `${secrets.NAME}`, rendered by
-`deploy/aws/render-pipelines.sh`):
+`deploy/render-pipelines.sh`):
 
-| Variable | Local value |
+| Variable | Laptop value |
 |---|---|
 | `REDPANDA_BROKERS` | `redpanda-0:9092,redpanda-1:9092,redpanda-2:9092` |
 | `AURORA_DSN` | `postgres://cdc_reader:<pw>@aurora:5432/ledger?sslmode=disable` |
@@ -186,17 +191,42 @@ Cloud the same names become `${secrets.NAME}`, rendered by
 
 ## Local secrets
 
-`license/` and `certs/generated/` are git-ignored. `scripts/gen-certs.sh`
-creates a throwaway CA, the MSK broker certificate and the Connect client
-certificate (subject `CN=tidb-cdc-connect`).
+`license/` and `certs/generated/` are git-ignored. On a laptop,
+`local/gen-certs.sh` creates a throwaway CA, the MSK broker certificate and
+the Connect client certificate (subject `CN=tidb-cdc-connect`). On AWS,
+`deploy/push.sh` writes the client certificate AWS Private CA issued (same
+subject) to the host's `certs/generated/`, and `deploy/byoc.sh` keeps the
+passwords it generates in `certs/generated/byoc.env` on your laptop.
+
+## Redpanda BYOC names
+
+Set by `deploy/byoc.sh` (`make byoc-up`):
+
+| Name | What it is |
+|---|---|
+| `cdc-aurora`, `apply-tidb`, `msk-ingest`, `fanout-reporting` | Managed pipeline display names, tagged `demo=tidb-cdc` |
+| `tidb-cdc` | SCRAM-SHA-256 Kafka user for the pipelines, TiCDC and the tools |
+| `connect_apply` | TiDB user of `apply-tidb` and `msk-ingest` (SELECT, INSERT, UPDATE, DELETE on `ledger.*`) |
+| `AURORA_DSN`, `TIDB_DSN`, `REPORTING_DSN`, `MSK_BROKERS`, `MSK_CLIENT_CERT_PEM`, `MSK_CLIENT_KEY_PEM`, `RP_USER_<PIPELINE>`, `RP_PASSWORD_<PIPELINE>` | The 12 secrets, scope Redpanda Connect (`<PIPELINE>` is `CDC_AURORA`, `APPLY_TIDB` or `FANOUT_REPORTING`) |
+| `.env.byoc` on the host | `DEMO_MODE=byoc`, `COMPOSE_FILE`, `HOST_PRIVATE_IP`, `BYOC_BROKERS`, `BYOC_USER`, `BYOC_PASSWORD`, `REPORTING_PASSWORD`, `REPORTING_WRITER_PASSWORD` |
+| `certs/generated/byoc.env` on the laptop | The generated passwords (git-ignored) |
 
 ## AWS mapping
 
-| Local service | AWS |
-|---|---|
-| aurora | Aurora PostgreSQL, cluster parameter `rds.logical_replication=1` |
-| msk | Amazon MSK, TLS client authentication through AWS Private CA |
-| redpanda-* and console | Redpanda BYOC or BYOVPC cluster |
-| cdc-aurora, apply-tidb, msk-ingest, fanout-reporting | Redpanda Connect pipelines on that cluster (`redpanda_pipeline`), credentials as `${secrets.NAME}` |
-| pd, tikv, tidb, ticdc | TiDB Cloud Dedicated with its changefeed to Kafka, or self-managed TiDB on EC2/EKS |
-| reporting | RDS PostgreSQL or Redshift |
+The main path is Redpanda BYOC (`DEMO_MODE=byoc`); the self-managed
+alternative (`DEMO_MODE=aws`) runs Redpanda and the pipelines on the EC2
+host. Both use the same AWS services, created by `terraform/`.
+
+| Local service | AWS, Redpanda BYOC (main path) | AWS, self-managed |
+|---|---|---|
+| aurora | Aurora PostgreSQL 17, one `db.r7g.large` writer, cluster parameter `rds.logical_replication=1` (`terraform/aurora.tf`) | Same |
+| msk | Amazon MSK 3.9.x, 3 x `kafka.t3.small`, TLS client authentication through AWS Private CA (`terraform/msk.tf`) | Same |
+| redpanda-* and console | Redpanda BYOC cluster in the same account and region, peered with the demo VPC (`terraform/byoc.tf`); Redpanda Cloud is the console | Docker on the EC2 host |
+| cdc-aurora, apply-tidb, msk-ingest, fanout-reporting | Managed Redpanda Connect pipelines on the BYOC cluster, created by `deploy/byoc.sh`, credentials as `${secrets.NAME}` | Docker on the EC2 host |
+| pd, tikv, tidb, ticdc | Docker on the EC2 host (`terraform/host.tf`); TiCDC writes to the BYOC cluster | Docker on the EC2 host; TiCDC writes to the local brokers |
+| reporting | PostgreSQL in Docker on the EC2 host, standing in for RDS PostgreSQL or Redshift | Same |
+| loadgen, legacy-producer, tools, prometheus, grafana | Docker on the EC2 host | Same |
+
+In production, TiDB can also be TiDB Cloud Dedicated with its changefeed to
+Kafka, and reporting RDS PostgreSQL or Redshift; see
+[FAQ.md](FAQ.md#tidb-cloud-dedicated-with-redpanda-byoc).

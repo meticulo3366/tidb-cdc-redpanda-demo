@@ -1,4 +1,0 @@
-owner      = "your-name"
-ttl        = "72h"
-admin_cidr = "203.0.113.10/32"   # your public IP: curl -s https://checkip.amazonaws.com
-# byoc_network_id = "<id>"     # optional: peer a Redpanda BYOC cluster's network (rpk cloud cluster describe <id>)

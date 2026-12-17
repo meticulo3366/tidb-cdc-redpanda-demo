@@ -1,0 +1,54 @@
+# BYOC mode: the four Redpanda Connect pipelines (cdc-aurora, apply-tidb,
+# msk-ingest, fanout-reporting) run as managed pipelines on a Redpanda BYOC
+# cluster in the same AWS account, deployed by deploy/byoc.sh. This host keeps
+# TiDB, TiCDC, reporting PostgreSQL, observability and the load generators;
+# TiCDC and the tools reach the BYOC brokers over the VPC peering in
+# terraform/byoc.tf. Redpanda Cloud is the console, so the local brokers and
+# Redpanda Console do not run here.
+#
+# deploy/byoc.sh writes .env.byoc on the host (DEMO_MODE=byoc, COMPOSE_FILE
+# with this file, HOST_PRIVATE_IP, BYOC_BROKERS, BYOC_USER, BYOC_PASSWORD and
+# the reporting passwords), and push.sh keeps those settings in .env.
+services:
+  # Not run here: Redpanda BYOC provides the brokers and runs the pipelines.
+  redpanda-0:
+    scale: 0
+  redpanda-1:
+    scale: 0
+  redpanda-2:
+    scale: 0
+  console:
+    scale: 0
+  cdc-aurora:
+    scale: 0
+  apply-tidb:
+    scale: 0
+  msk-ingest:
+    scale: 0
+  fanout-reporting:
+    scale: 0
+
+  # The managed pipelines write here over the peering. Published on the host's
+  # private IP only; the host security group admits the BYOC VPC's CIDR.
+  tidb:
+    ports: ["${HOST_PRIVATE_IP}:4000:4000"]
+  reporting:
+    ports: ["${HOST_PRIVATE_IP}:15433:5432"]
+
+  redpanda-init:
+    environment:
+      RPK_BROKERS: ${BYOC_BROKERS}
+      RPK_USER: ${BYOC_USER}
+      RPK_PASS: ${BYOC_PASSWORD}
+      RPK_SASL_MECHANISM: SCRAM-SHA-256
+      RPK_TLS_ENABLED: "true"
+
+  ticdc-changefeed:
+    environment:
+      CHANGEFEED_SINK: "kafka://${BYOC_BROKERS}/tidb.ledger._default?protocol=canal-json&enable-tidb-extension=true&kafka-version=3.7.0&partition-num=1&replication-factor=3&max-message-bytes=4194304&required-acks=-1&compression=lz4&enable-tls=true&sasl-mechanism=SCRAM-SHA-256&sasl-user=${BYOC_USER}&sasl-password=${BYOC_PASSWORD}"
+
+  tools:
+    environment:
+      REDPANDA_BROKERS: ${BYOC_BROKERS}
+      REDPANDA_SASL_USER: ${BYOC_USER}
+      REDPANDA_SASL_PASSWORD: ${BYOC_PASSWORD}

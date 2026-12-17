@@ -20,6 +20,30 @@ in this repository: `connect/*.yaml`, `connect/templates/cdc-aurora.yaml.tmpl`,
 `legacy-producer` is load only. It stands in for the applications that
 already publish card authorizations to MSK.
 
+## On Redpanda BYOC
+
+The values below are the ones `docker-compose.yml` passes to the pipelines in
+Docker (laptop and self-managed modes). On Redpanda BYOC, the main path, the
+four pipelines run as managed pipelines rendered from the same files by
+`deploy/render-pipelines.sh`, so the hops, settings and delivery rules are the
+same. What differs:
+
+| Setting | In Docker | On Redpanda BYOC |
+|---|---|---|
+| Connection variables (`AURORA_DSN`, `TIDB_DSN`, `REPORTING_DSN`, `MSK_*`) | Environment variables from compose | `${secrets.NAME}` from the cluster's secrets store, written by `deploy/byoc.sh` |
+| `TIDB_DSN` user and address | `root` at `tidb:4000` | `connect_apply` (SELECT, INSERT, UPDATE, DELETE on `ledger.*`) at the host's private IP, port 4000 |
+| `REPORTING_DSN` address | `reporting:5432` | The host's private IP, port 15433 |
+| Redpanda inputs and outputs | Plaintext to the local brokers | TLS and SCRAM-SHA-256 (`${secrets.RP_USER_<PIPELINE>}`) to the BYOC brokers |
+| MSK `tls.root_cas` | `${MSK_CA_PEM}` | Removed: MSK's broker certificates verify against the system roots |
+| `${NAME:default}` tuning variables | Read from the environment | Replaced by their defaults (override with `RENDER_SET_<NAME>`) |
+| Top-level `http` and `logger` blocks | Kept | Removed: Redpanda Cloud runs the HTTP endpoint and collects logs |
+| Compute | 3 CPUs and 3 GiB per container, `GOMEMLIMIT=2400MiB` | Requested CPU: `cdc-aurora` 1, `apply-tidb` 2, `msk-ingest` 0.5, `fanout-reporting` 2 |
+| TiCDC sink | The local brokers | The BYOC brokers, SCRAM-SHA-256 over TLS (`deploy/docker-compose.byoc.yml`) |
+
+The rules of the render are in [FAQ.md, Rendering the pipelines for Redpanda
+Cloud](FAQ.md#rendering-the-pipelines-for-redpanda-cloud) and in the header
+of `deploy/render-pipelines.sh`.
+
 ## Hop 1: Aurora to Redpanda (`cdc-aurora`)
 
 The factory renders `connect/generated/cdc-aurora.yaml` from
@@ -131,8 +155,10 @@ larger.
   `query: '${! json("sql").not_empty() }'`, `args_mapping: root = this.args`,
   `conn_max_open: 8`, `max_in_flight: ${APPLY_MAX_IN_FLIGHT:8}`.
 
-`TIDB_DSN` is
-`root@tcp(tidb:4000)/ledger?interpolateParams=true&multiStatements=true&time_zone=%27%2B00%3A00%27&maxAllowedPacket=67108864`:
+In Docker, `TIDB_DSN` is
+`root@tcp(tidb:4000)/ledger?interpolateParams=true&multiStatements=true&time_zone=%27%2B00%3A00%27&maxAllowedPacket=67108864`.
+On Redpanda BYOC the user and address differ ([On Redpanda
+BYOC](#on-redpanda-byoc)) and the parameters are the same:
 
 | Parameter | Why |
 |---|---|
@@ -147,7 +173,8 @@ so the retry ends in the same state.
 
 ## Hop 3: MSK to TiDB (`msk-ingest`)
 
-**Input `redpanda`** against `${MSK_BROKERS}` (`msk:9094`):
+**Input `redpanda`** against `${MSK_BROKERS}` (`msk:9094` on a laptop, the
+MSK TLS bootstrap brokers on AWS):
 
 | Field | Value |
 |---|---|
@@ -159,10 +186,13 @@ so the retry ends in the same state.
 | `tls.root_cas` | `${MSK_CA_PEM}` |
 | `tls.client_certs` | `cert: ${MSK_CLIENT_CERT_PEM}`, `key: ${MSK_CLIENT_KEY_PEM}` |
 
-The container's entrypoint reads `certs/generated/{ca.crt,client.crt,client.key}`
-into those three variables, so the YAML references certificates the same way
-Redpanda Cloud references secrets. The client certificate's subject
-(`CN=tidb-cdc-connect`, from `scripts/gen-certs.sh`) becomes the Kafka
+In Docker, the container's entrypoint reads
+`certs/generated/{ca.crt,client.crt,client.key}` into those three variables,
+so the YAML references certificates the same way Redpanda Cloud references
+secrets. On Redpanda BYOC the certificate and key are the secrets
+`MSK_CLIENT_CERT_PEM` and `MSK_CLIENT_KEY_PEM`, and `root_cas` is removed. The client certificate's subject
+(`CN=tidb-cdc-connect`, from `local/gen-certs.sh` on a laptop, from AWS
+Private CA on AWS) becomes the Kafka
 principal, as on Amazon MSK, where ACLs are granted to the certificate's
 principal. This pipeline reads MSK in place, with its own consumer group;
 existing MSK
@@ -188,7 +218,10 @@ keyed by `auth_id`.
 
 `scripts/create-changefeed.sh` creates the changefeed `ledger-to-redpanda`
 once. It is idempotent: an existing changefeed is left alone, and a stopped
-or failed one is resumed. The sink URI:
+or failed one is resumed. The sink URI with the local brokers (in BYOC mode,
+`deploy/docker-compose.byoc.yml` sets `CHANGEFEED_SINK` to the BYOC brokers
+with the same parameters plus `enable-tls=true` and SCRAM-SHA-256
+credentials):
 
 ```
 kafka://redpanda-0:9092,redpanda-1:9092,redpanda-2:9092/tidb.ledger._default
@@ -390,10 +423,12 @@ acknowledgement depend on mapping each result back to its source offsets.
 When only some of the statements fail, offsets of changes that were never
 written can then be committed, and those changes never reach the target.
 
-Verified result: after `make chaos` (`kill -9` of `apply-tidb` mid-batch, one
-of three brokers stopped for 30 s, a TiDB restart and `kill -9` of
-`cdc-aurora`, all under load), `make verify` passed with 8,564,565 rows
-fingerprinted.
+Verified on AWS, against real Aurora and MSK: in self-managed mode on the
+EC2 host, the failure drill of `make test` (`kill -9` of `apply-tidb`
+mid-batch, one of three brokers stopped for 30 s, a TiDB restart and
+`kill -9` of `cdc-aurora`, all under load) ended in a verifier `PASS`. On
+Redpanda BYOC, after 120 s of load at 1,000 TPS, `make verify` passed on
+5,968,473 rows.
 
 ## Reject, never skip
 
@@ -593,13 +628,16 @@ marker.
   node.
 - **Replay transient.** Rows can show older versions during a replay (see
   above).
-- **Retention.** Topics keep 24 hours locally, so `make replay-reporting`
-  re-applies at most the last 24 hours. Rebuilding an empty target from the
-  log needs retention, or Tiered Storage, that covers its whole history.
+- **Retention.** Topics keep 24 hours, on the BYOC cluster too, so a replay
+  (`make byoc-replay`, or `make replay-reporting` in Docker) re-applies at
+  most the last 24 hours. Rebuilding an empty target from the log needs
+  retention, or Tiered Storage, that covers its whole history.
 - **Scale tables have one partition each,** which keeps order and limits
   per-table parallelism.
-- **Clock skew.** Per-row latency compares clocks of different systems. Here
-  they share one host.
+- **Clock skew.** Per-row latency compares clocks of different systems. On
+  AWS, `_src_commit_ms` comes from Aurora's clock and the apply times from
+  the EC2 host's, so the skew between them is part of the number. On a
+  laptop they share one clock.
 - **Partition ownership changes during a retry.** Order rests on one owner
   per partition. If a partition is revoked while a batch for it is being
   retried (a consumer misses its session timeout during a database outage,

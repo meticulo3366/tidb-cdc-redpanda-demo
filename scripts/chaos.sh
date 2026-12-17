@@ -10,6 +10,7 @@
 # Each failure is something that happens in production: a pod eviction, a
 # broker upgrade, a database failover, a node crash.
 source "$(dirname "$0")/lib.sh"
+require_mode local aws
 
 step() { printf '\n%s%s%s\n' "$B" "$*" "$X"; }
 pause_s() { local s=$1; while (( s > 0 )); do printf '\r  %ss ' "$s"; sleep 1; s=$((s - 1)); done; printf '\r'; }

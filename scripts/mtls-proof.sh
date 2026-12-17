@@ -37,7 +37,7 @@ YAML
 }
 
 log "client certificate subject"
-openssl x509 -in certs/generated/client.crt -noout -checkend 2592000 >/dev/null || warn "the client certificate expires within 30 days (scripts/gen-certs.sh --force)"
+openssl x509 -in certs/generated/client.crt -noout -checkend 2592000 >/dev/null || warn "the client certificate expires within 30 days (laptop: local/gen-certs.sh --force; AWS: terraform apply -replace=aws_acmpca_certificate.client, then deploy/push.sh)"
 openssl x509 -in certs/generated/client.crt -noout -subject -issuer | sed 's/^/  /'
 
 log "1. connect WITHOUT a client certificate"
@@ -46,8 +46,12 @@ r=$(probe without); printf '  broker answered: %s\n' "${r:-connection refused}"
 
 log "2. connect WITH the client certificate"
 r=$(probe with); printf '  broker answered: %s\n' "${r:-no answer}"
-[[ "$r" =~ UNKNOWN_TOPIC_OR_PARTITION|TOPIC_AUTHORIZATION_FAILED ]] || die "the broker did not accept the client certificate (certificates out of date? run scripts/gen-certs.sh --force and make reset)"
+[[ "$r" =~ UNKNOWN_TOPIC_OR_PARTITION|TOPIC_AUTHORIZATION_FAILED ]] || die "the broker did not accept the client certificate (certificates out of date? laptop: local/gen-certs.sh --force and make reset; AWS: deploy/push.sh)"
 ok "TLS handshake accepted (the probe topic does not exist, so the broker answers at the Kafka layer)"
 
-log "3. the running msk-ingest pipeline uses the same certificate"
-curl -s http://127.0.0.1:4197/metrics | grep -E '^input_connection_up' | sed 's/^/  /' || true
+if [[ "$DEMO_MODE" != byoc ]]; then
+  log "3. the running msk-ingest pipeline uses the same certificate"
+  curl -s http://127.0.0.1:4197/metrics | grep -E '^input_connection_up' | sed 's/^/  /' || true
+else
+  log "3. on BYOC, the managed msk-ingest pipeline uses the same certificate from the secrets store"
+fi

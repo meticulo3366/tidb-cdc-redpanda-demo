@@ -6,6 +6,7 @@
 #
 #   scripts/scale.sh 200
 source "$(dirname "$0")/lib.sh"
+require_mode local aws
 N="${1:-${SCALE_TABLES:-200}}"
 
 log "adding $N tables to Aurora and re-rendering from the catalog"

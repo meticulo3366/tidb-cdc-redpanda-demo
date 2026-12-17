@@ -12,6 +12,7 @@
 # Start from a fresh stack (make reset) for a live session: act 6 adds 200
 # tables, and running it twice just reports the tables that already exist.
 source "$(dirname "$0")/lib.sh"
+require_mode local aws
 AUTO="${AUTO:-0}"
 FAILS=()
 T0=$SECONDS
@@ -54,7 +55,7 @@ pipelines_running() {
 load_on() { LOAD_SECONDS="$1" dc --profile load up -d loadgen legacy-producer >/dev/null 2>&1; }
 load_off() { dc --profile load stop loadgen legacy-producer >/dev/null 2>&1; }
 
-pipelines_running || die "the stack is not running: run make up first"
+pipelines_running || die "the pipelines are not running here: run make up first (laptop: make local)"
 
 # ------------------------------------------------------------------------
 act 1 "The estate"
@@ -124,8 +125,8 @@ pause
 # ------------------------------------------------------------------------
 act 8 "Where it runs, and who supports it"
 say "These pipeline files deploy as managed Redpanda Connect pipelines after a mechanical render, on a BYOC or BYOVPC cluster in the AWS account you choose."
-say "docs/AWS.md covers the deployment options, networking, mTLS to MSK, and the support split."
-show "less docs/AWS.md"
+say "docs/FAQ.md covers the deployment options, networking, mTLS to MSK, and the support split."
+show "less docs/FAQ.md"
 
 printf '\n%sWhat you just saw%s (%ss)\n' "$B" "$X" "$((SECONDS - T0))"
 if (( ${#FAILS[@]} )); then

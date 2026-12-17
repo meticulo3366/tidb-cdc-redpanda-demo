@@ -22,17 +22,37 @@ jobs:
               connect/templates/cdc-aurora.yaml.tmpl > connect/generated/cdc-aurora.yaml
       - run: make lint
       - run: make test-pipelines
+      - name: Render the pipelines for Redpanda Cloud (BYOC) and lint them
+        run: deploy/render-pipelines.sh --lint
 
   scripts:
-    name: Script and tool syntax
+    name: Scripts, compose files and tools
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: for f in scripts/*.sh load/*.sh sql/*/*.sh; do bash -n "$f"; done
+      - run: for f in scripts/*.sh local/*.sh deploy/*.sh load/*.sh sql/*/*.sh; do bash -n "$f"; done
       - run: python3 -m py_compile tools/*.py
-      - run: docker compose config --quiet
+      - name: Compose configuration, each mode
+        env:
+          AURORA_HOST: aurora.example.internal
+          MSK_BROKERS: b-1.msk.example.internal:9094
+        run: |
+          docker compose -f docker-compose.yml config --quiet
+          docker compose -f docker-compose.yml -f local/docker-compose.local.yml config --quiet
+          HOST_PRIVATE_IP=10.60.0.10 BYOC_BROKERS=seed.example:9092 BYOC_USER=u BYOC_PASSWORD=p \
+            docker compose -f docker-compose.yml -f deploy/docker-compose.byoc.yml config --quiet
       - name: No secrets tracked
         run: |
-          if git ls-files | grep -E '(\.license$|\.pem$|\.key$|\.crt$|^\.env$|^license/[^R])'; then
+          if git ls-files | grep -E '(\.license$|\.pem$|\.key$|\.crt$|^\.env$|^\.env\.byoc$|tfstate|terraform\.tfvars$|^license/[^R])'; then
             echo "secret material is tracked"; exit 1
           fi
+
+  terraform:
+    name: Terraform format and validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - run: terraform -chdir=terraform fmt -check -recursive
+      - run: terraform -chdir=terraform init -backend=false -input=false
+      - run: terraform -chdir=terraform validate

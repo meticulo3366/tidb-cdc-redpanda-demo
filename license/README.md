@@ -1,9 +1,15 @@
 # Redpanda license
 
 `cdc-aurora` reads Aurora with `postgres_cdc`, a Redpanda Connect Enterprise
-component. It needs a Redpanda Enterprise license that includes Redpanda
-Connect. The other pipelines use open-source components only. In Redpanda
-Cloud (BYOC, BYOVPC) the license is included and no file is needed.
+component. Where `cdc-aurora` runs in Docker, it needs a Redpanda Enterprise
+license that includes Redpanda Connect. The other pipelines use open-source
+components only.
+
+| Mode | License file |
+|---|---|
+| Redpanda BYOC (`DEMO_MODE=byoc`, the main path) | Not needed: Redpanda BYOC runs the pipelines and provides the license |
+| Self-managed on the EC2 host (`DEMO_MODE=aws`, `make aws-self-managed`) | Needed on your laptop; `deploy/push.sh` copies it to the host |
+| Laptop (`DEMO_MODE=local`, `make local`) | Needed |
 
 ## Get a license
 
@@ -22,17 +28,25 @@ Cloud (BYOC, BYOVPC) the license is included and no file is needed.
 ## Place it
 
 Put the file at `license/redpanda.license`. To keep it somewhere else, set
-`REDPANDA_LICENSE_FILE` in `.env` to its path:
+`REDPANDA_LICENSE_FILE` in `.env` to its path (for `deploy/push.sh`, export
+it in your shell instead; the host always reads `license/redpanda.license`):
 
 ```bash
 REDPANDA_LICENSE_FILE=/secure/path/redpanda.license
 ```
 
-`make up` stops before starting anything if the file is missing or empty.
+`make local` (laptop) and `make aws-self-managed` (`deploy/push.sh`, EC2
+host) stop before starting the stack if the file is missing or empty.
 Docker Compose mounts it read-only into `cdc-aurora` at
 `/etc/redpanda/redpanda.license` and points `REDPANDA_LICENSE_FILEPATH` at it.
 
+The Connect container runs as a non-root user, so on a Linux host the file
+must be readable by others (`chmod 644 license/redpanda.license`).
+`deploy/push.sh` sets that on the EC2 host. macOS Docker Desktop hides this.
+
 ## Check that it loaded
+
+On the laptop, or on the EC2 host (`make ssh`) in self-managed mode:
 
 ```bash
 docker compose logs cdc-aurora | grep -i license

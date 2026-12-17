@@ -1,0 +1,8 @@
+owner      = "your-name"
+ttl        = "72h"
+admin_cidr = "203.0.113.10/32"   # your public IP: curl -s https://checkip.amazonaws.com
+# Redpanda BYOC (docs/SETUP.md): the cluster and its network, both shown in
+# Redpanda Cloud (cluster overview, and Networks); BYOC_CLUSTER_ID=<id> deploy/byoc.sh info
+# prints the network ID for a cluster ID.
+byoc_cluster_id = ""   # e.g. d1abc2defghijklmnop0
+byoc_network_id = ""   # e.g. d1abc2defghijklmnoq0

@@ -3,7 +3,7 @@
 set -eu
 SERVER=http://ticdc:8300
 ID=ledger-to-redpanda
-# CHANGEFEED_SINK points it at another cluster (BYOC mode: deploy/aws-ec2/docker-compose.byoc.yml).
+# CHANGEFEED_SINK points it at another cluster (BYOC mode: deploy/docker-compose.byoc.yml).
 SINK="${CHANGEFEED_SINK:-kafka://redpanda-0:9092,redpanda-1:9092,redpanda-2:9092/tidb.ledger._default?protocol=canal-json&enable-tidb-extension=true&kafka-version=3.7.0&partition-num=1&replication-factor=3&max-message-bytes=4194304&required-acks=-1&compression=lz4}"
 
 until curl -sf "$SERVER/api/v2/health" >/dev/null; do sleep 2; done
